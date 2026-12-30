@@ -1,12 +1,30 @@
 'use strict';
-/* Simple Memo — 단일 파일 PWA. 데이터: IndexedDB(로컬) + GitHub 비공개 저장소(동기화, 선택). */
+/* Simple Memo — 순수 HTML/JS PWA. 데이터: IndexedDB(로컬) + GitHub 비공개 저장소(동기화, 선택). */
+
+/* ---------- 웹앱 설치 이벤트: 앱 최상단에서 먼저 잡아 두고 설정 화면에서 꺼내 씀 ---------- */
+const Install = { prompt: null };
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); Install.prompt = e; });
+addEventListener('appinstalled', () => { Install.prompt = null; toast('앱으로 설치했습니다'); });
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+/* ---------- 앱 버전 (배포 시 sw.js VERSION도 같은 값으로) ---------- */
+const APP_VERSION = '2.0.0';
+const CHANGELOG = [
+  ['2.0.0', '2026-12-30', ['흰 배경·단색(#004806) 디자인으로 전면 개편, PC 목록 1/5', '입력하면 바로 메모 생성·자동 저장, 작성 중 주기 동기화', '상단 메뉴·검색·메모방 드롭다운, + 메뉴로 기능 정리', '전체 메모 검색, 메모별 수정 이력·되돌리기', '자동/수동 앱 업데이트, 웹앱 설치 버튼', '첫 실행 안내(이 기기에만 저장 / GitHub 동기화 / 초대코드 참여)']],
+  ['1.0.0', '2026-12-11', ['첫 버전']],
+];
+
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ico = n => `<svg class="i"><use href="#i-${n}"/></svg>`;
 const pad = n => String(n).padStart(2, '0');
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
 const dayKey = t => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const fmtFull = t => { const d = new Date(t); return `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const fmtHM = t => { const d = new Date(t); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const fmtDay = k => { const [y, m, d] = k.split('-').map(Number); const w = '일월화수목금토'[new Date(y, m - 1, d).getDay()]; return `${y}년 ${m}월 ${d}일 (${w})`; };
+const isDesk = () => matchMedia('(min-width:900px)').matches;
 
 /* ---------- base64 (UTF-8 안전) ---------- */
 const bytesToB64 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
@@ -18,8 +36,13 @@ const b64dec = b => new TextDecoder().decode(b64ToBytes(b));
 const DB = (() => {
   let p;
   const open = () => p ||= new Promise((res, rej) => {
-    const r = indexedDB.open('simplememo', 1);
-    r.onupgradeneeded = () => { r.result.createObjectStore('memos', { keyPath: 'id' }); r.result.createObjectStore('kv'); };
+    const r = indexedDB.open('simplememo', 2);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      if (!d.objectStoreNames.contains('memos')) d.createObjectStore('memos', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv');
+      if (!d.objectStoreNames.contains('revs')) d.createObjectStore('revs', { keyPath: 'id' }); // v2: 메모별 수정 이력
+    };
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   });
   const tx = async (store, mode, fn) => {
@@ -36,6 +59,8 @@ const DB = (() => {
     get: k => tx('kv', 'readonly', s => s.get(k)),
     set: (k, v) => tx('kv', 'readwrite', s => { s.put(v, k); }),
     del: k => tx('kv', 'readwrite', s => { s.delete(k); }),
+    revGet: id => tx('revs', 'readonly', s => s.get(id)),
+    revPut: rec => tx('revs', 'readwrite', s => { s.put(rec); }),
   };
 })();
 
@@ -66,31 +91,44 @@ const Secrets = {
   has: name => !!localStorage.getItem('sm.secret.' + name),
 };
 
+/* ---------- 수정 이력 (이 기기에만 보관, 동기화하지 않음) ---------- */
+const REV_MAX = 50, REV_GAP = 10 * 60 * 1000; // 메모당 최대 50개, 오래 편집하면 10분마다 한 번 보관
+const pushRev = (list, rev, max = REV_MAX) => (!rev.body || list.at(-1)?.body === rev.body ? list : [...list, rev].slice(-max));
+const Revs = {
+  async list(id) { return (await DB.revGet(id))?.list || []; },
+  async add(m) {
+    if (!m || m.deleted) return;
+    const list = await this.list(m.id), next = pushRev(list, { t: m.updatedAt, body: m.body, by: m.author || '' });
+    if (next !== list) await DB.revPut({ id: m.id, list: next });
+  },
+};
+
 /* ---------- 설정 ---------- */
 const FONTS = {
-  pretendard: "'Pretendard Variable',Pretendard,-apple-system,'Apple SD Gothic Neo','Malgun Gothic',system-ui,sans-serif",
+  base: '"Inter","Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif',
   system: "-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR',system-ui,sans-serif",
   serif: "'AppleMyungjo','Nanum Myeongjo','Batang','Noto Serif KR',serif",
   mono: "ui-monospace,'D2Coding','SF Mono',Consolas,monospace",
 };
 const DEF = {
-  userName: '나', autoAuthorTag: true, startMode: 'text', layout: 'list', desktopWidth: 'wide',
-  sort: 'created', sortDir: 'asc',
+  userName: '나', autoAuthorTag: true, startMode: 'text', startGroup: 'last', layout: 'list', desktopWidth: 'wide',
+  tsPos: 'head', sort: 'created', sortDir: 'asc',
   ts: { y: true, m: true, d: true, h: true, min: true }, hour12: false,
-  fmt: { font: 'pretendard', size: 16, lh: 1.6, ls: 0, px: 14, py: 10 },
+  fmt: { font: 'base', size: 16, lh: 1.6, ls: 0, px: 16, py: 8 },
   presets: [
     { id: 'p1', label: '식사량', type: 'choice', options: '안 먹음,조금,보통,많이', unit: '', tag: '식사' },
     { id: 'p2', label: '수분섭취', type: 'number', options: '', unit: 'ml', tag: '수분' },
     { id: 'p3', label: '복약', type: 'check', options: '', unit: '', tag: '복약' },
     { id: 'p4', label: '오늘 할 일', type: 'checklist', options: '', unit: '', tag: '할일' },
   ],
-  groups: [{ id: 'me', name: '나만의 메모', shared: false, repo: '' }],
+  groups: [{ id: 'me', name: '나의 메모', shared: false, repo: '' }],
   currentGroup: 'me', metaUpdatedAt: 0,
-  sync: { enabled: false, repo: '', branch: 'main', mode: 'manual', debounce: 60, times: '08:00,20:00' },
+  sync: { enabled: false, repo: '', branch: 'main', mode: 'onchange', debounce: 5, times: '08:00,20:00' },
   ai: { provider: 'claude', model: { claude: 'claude-sonnet-5-5', gemini: 'gemini-flash-latest' }, prompt: '' },
+  autoUpdate: true, onboarded: false,
 };
 let S, SS = {}, memos = [];
-const st = { tab: 'memo', selecting: false, sel: new Set(), editingId: null, images: [], dirty: false, q: '', from: '', to: '', calMonth: new Date(), calDay: null, scrollBottom: true, syncing: false };
+const st = { tab: 'memo', selecting: false, sel: new Set(), editingId: null, images: [], dirty: false, createdNow: false, snapAt: 0, expanded: false, opening: false, searching: false, q: '', calMonth: new Date(), calDay: null, scrollBottom: true, syncing: false, keep: 0 };
 
 const deepMerge = (a, b) => { for (const k in b) { if (b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) && a[k] && typeof a[k] === 'object') deepMerge(a[k], b[k]); else a[k] = b[k]; } return a; };
 const saveSettings = () => DB.set('settings', S);
@@ -117,8 +155,23 @@ function cleanNode(node) {
 }
 const parseInert = html => new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html').body; // 스크립트 비활성 문서
 function sanitize(html) { const b = parseInert(String(html ?? '')); cleanNode(b); return b.innerHTML; }
-function textOf(html) {
-  return parseInert(String(html).replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|h3|li)>/gi, '\n$&').replace(/<\/time>/gi, ' $&')).textContent.replace(/\n{3,}/g, '\n\n').trim();
+const BLOCK_RE = /^(P|DIV|H3|LI|UL|OL)$/;
+function textOf(html) { // 블록 앞뒤를 줄바꿈으로 ("제목<div>본문</div>" → "제목\n본문")
+  let out = '';
+  const walk = n => {
+    for (const c of n.childNodes) {
+      if (c.nodeType === 3) { out += c.data; continue; }
+      if (c.nodeType !== 1) continue;
+      if (c.tagName === 'BR') { out += '\n'; continue; }
+      const blk = BLOCK_RE.test(c.tagName);
+      if (blk && out && !out.endsWith('\n')) out += '\n';
+      walk(c);
+      if (c.tagName === 'TIME') out += ' ';
+      if (blk && !out.endsWith('\n')) out += '\n';
+    }
+  };
+  walk(parseInert(String(html)));
+  return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 const tcache = new Map();
 function mtext(m) { const c = tcache.get(m.id); if (c && c.b === m.body) return c.t; const t = textOf(m.body); tcache.set(m.id, { b: m.body, t }); return t; }
@@ -126,6 +179,11 @@ const tagsOf = txt => [...new Set((txt.match(/#[\p{L}\p{N}_]+/gu) || []).map(x =
 const titleOf = m => (mtext(m).split('\n').find(l => l.trim()) || (m.images?.length ? '(사진)' : '(빈 메모)')).trim().slice(0, 80);
 const previewOf = m => { const ls = mtext(m).split('\n').filter(l => l.trim()); return ls.slice(1).join(' ').slice(0, 140); };
 const textToHtml = txt => esc(txt); // 본문은 white-space:pre-wrap 이라 줄바꿈 그대로 유지
+const parseQuery = q => String(q).trim().toLowerCase().split(/\s+/).filter(Boolean);
+function matchQuery(m, terms) {
+  const txt = mtext(m).toLowerCase();
+  return terms.every(t => (t.startsWith('#') && t.length > 1 ? (m.tags || []).some(x => x.toLowerCase() === t.slice(1)) : txt.includes(t)));
+}
 
 function fmtTs(ms) {
   const d = new Date(ms), t = S.ts;
@@ -193,21 +251,8 @@ async function upsert(m, touch = true) {
 async function upsertMany(arr) { const now = Date.now(); arr.forEach(m => { m.updatedAt = now; replaceLocal(m); }); await DB.putMany(arr); onLocalChange(); }
 const tombstone = m => Object.assign(m, { deleted: true, body: '', images: [], tags: [], extraTags: [] }); // shortcut: 삭제 기록은 영구 보관(동기화용), 수만 건 이상 쌓이면 오래된 삭제기록 정리 기능 추가
 
-/* ---------- 목록 필터·정렬 ---------- */
-function filtered(list) {
-  let arr = list.filter(m => !m.deleted && m.groupId === S.currentGroup);
-  const q = st.q.trim().toLowerCase();
-  if (q) {
-    const terms = q.split(/\s+/);
-    arr = arr.filter(m => {
-      const txt = mtext(m).toLowerCase();
-      return terms.every(t => t.startsWith('#') && t.length > 1 ? m.tags.some(x => x.toLowerCase() === t.slice(1)) : txt.includes(t));
-    });
-  }
-  if (st.from) arr = arr.filter(m => dayKey(m.createdAt) >= st.from);
-  if (st.to) arr = arr.filter(m => dayKey(m.createdAt) <= st.to);
-  return sortMemos(arr);
-}
+/* ---------- 목록 정렬 ---------- */
+const filtered = list => sortMemos(list.filter(m => !m.deleted && m.groupId === S.currentGroup));
 function sortMemos(arr) {
   const dir = S.sortDir === 'asc' ? 1 : -1;
   const key = { created: m => m.createdAt, updated: m => m.updatedAt, event: m => m.eventDate || '', title: m => titleOf(m) }[S.sort] || (m => m.createdAt);
@@ -215,20 +260,27 @@ function sortMemos(arr) {
 }
 
 /* ---------- 렌더링 ---------- */
-function memoHTML(m, g) {
-  const sel = st.sel.has(m.id);
-  return `<div class="memo${sel ? ' sel' : ''}${st.editingId === m.id ? ' cur' : ''}" data-id="${esc(m.id)}">
+function memoHTML(m, g, inSearch = false) {
+  const sel = st.sel.has(m.id), mine = !g.shared || !m.author || m.author === S.userName;
+  const ts = S.tsPos === 'none' ? '' : `<time class="ts">${esc(fmtTs(m.createdAt))}</time>`;
+  const meta = [inSearch ? `<span>${esc(g.name)}</span>` : '', m.eventDate ? `<span class="ev">일정 ${m.eventDate}</span>` : '', S.tsPos === 'meta' ? ts : ''].join('');
+  return `<div class="memo ${mine ? 'mine' : 'other'}${sel ? ' sel' : ''}${st.editingId === m.id ? ' cur' : ''}" data-id="${esc(m.id)}">
 ${st.selecting ? `<input type="checkbox" class="chk-box" ${sel ? 'checked' : ''} tabindex="-1" aria-label="선택">` : ''}
-<div class="body"><div class="content full clamp">${m.body}</div><div class="content sum clamp"><span class="ttl">${esc(titleOf(m))}</span><span class="pv">${esc(previewOf(m))}</span></div>
-${m.images?.length ? `<div class="thumbs">${m.images.map(src => `<img src="${src}" alt="첨부 사진" loading="lazy">`).join('')}</div>` : ''}</div>
-${m.tags?.length ? `<div class="tags">${m.tags.map(t => `<button class="chip tagc" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
-<div class="meta">${g.shared && m.author ? `<span class="author">${esc(m.author)}</span>` : ''}${m.eventDate ? `<span class="ev">📅 ${m.eventDate}</span>` : ''}<span>${esc(fmtTs(m.createdAt))}</span></div></div>`;
+${g.shared && !mine ? `<div class="author">${esc(m.author)}</div>` : ''}
+<div class="body">${S.tsPos === 'head' ? ts : ''}<div class="content full clamp">${m.body}</div><div class="sum"><span class="ttl">${esc(titleOf(m))}</span><span class="pv">${esc(previewOf(m))}</span></div>
+${m.images?.length ? `<div class="thumbs">${m.images.map(src => `<img src="${src}" alt="첨부 사진" loading="lazy">`).join('')}</div>` : ''}
+${m.tags?.length ? `<div class="tags">${m.tags.map(t => `<button class="tagc" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}</div>
+<div class="meta">${meta}</div></div>`;
 }
 function renderList() {
-  const pane = $('#listPane'), list = $('#memoList'), g = curGroup(), arr = filtered(memos);
-  pane.classList.toggle('cards', S.layout === 'card');
+  const pane = $('#listPane'), list = $('#memoList');
+  const atBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 48;
+  pane.classList.toggle('cards', S.layout === 'card' && !st.searching);
   pane.classList.toggle('selecting', st.selecting);
-  if (!arr.length) { list.innerHTML = `<div class="empty">${st.q || st.from || st.to ? '조건에 맞는 메모가 없습니다' : '첫 메모를 입력해 보세요'}</div>`; return; }
+  pane.classList.toggle('searching', st.searching);
+  if (st.searching) return renderSearch(list);
+  const g = curGroup(), arr = filtered(memos);
+  if (!arr.length) { list.innerHTML = '<div class="empty">아래 입력창에 바로 메모하세요</div>'; return; }
   const sep = S.sort === 'created' || S.sort === 'updated';
   let html = '', last = '';
   for (const m of arr) {
@@ -237,14 +289,20 @@ function renderList() {
     html += memoHTML(m, g);
   }
   list.innerHTML = html;
-  if (st.scrollBottom) { pane.scrollTop = S.sortDir === 'asc' ? pane.scrollHeight : 0; st.scrollBottom = false; }
+  if (st.scrollBottom || (atBottom && S.sortDir === 'asc')) { pane.scrollTop = S.sortDir === 'asc' ? pane.scrollHeight : 0; st.scrollBottom = false; }
 }
-function renderTagChips() {
-  const cnt = {};
-  memos.forEach(m => { if (!m.deleted && m.groupId === S.currentGroup) m.tags.forEach(t => cnt[t] = (cnt[t] || 0) + 1); });
-  const q = st.q.trim();
-  $('#tagChips').innerHTML = Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 40)
-    .map(([t, n]) => `<button class="chip${q === '#' + t ? ' on' : ''}" data-tag="${esc(t)}">#${esc(t)} ${n}</button>`).join('');
+function renderSearch(list) {
+  const terms = parseQuery(st.q);
+  if (!terms.length) {
+    const cnt = {};
+    memos.forEach(m => { if (!m.deleted) (m.tags || []).forEach(t => cnt[t] = (cnt[t] || 0) + 1); });
+    const tags = Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 40);
+    list.innerHTML = `<div class="empty">모든 메모방의 메모에서 찾습니다<br>#태그로 태그만 찾을 수 있습니다</div>${tags.length ? `<div class="tagcloud">${tags.map(([t, n]) => `<button class="chip" data-tag="${esc(t)}">#${esc(t)} ${n}</button>`).join('')}</div>` : ''}`;
+    return;
+  }
+  const arr = memos.filter(m => !m.deleted && matchQuery(m, terms)).sort((a, b) => b.updatedAt - a.updatedAt);
+  list.innerHTML = arr.length ? `<div class="daysep">검색 결과 ${arr.length}개</div>` + arr.slice(0, 300).map(m => memoHTML(m, groupOf(m.groupId), true)).join('') : '<div class="empty">검색 결과가 없습니다</div>';
+  $('#listPane').scrollTop = 0;
 }
 function renderCal() {
   const y = st.calMonth.getFullYear(), mo = st.calMonth.getMonth(), g = curGroup();
@@ -258,7 +316,7 @@ function renderCal() {
   let html = [...'일월화수목금토'].map(d => `<div class="dow">${d}</div>`).join('');
   for (let i = 0; i < 42; i++) {
     const d = new Date(y, mo, 1 - first + i), k = dayKey(d), b = by[k];
-    html += `<button class="day${d.getMonth() !== mo ? ' out' : ''}${k === today ? ' today' : ''}${k === st.calDay ? ' on' : ''}" data-k="${k}" aria-label="${fmtDay(k)} 메모 ${b?.n || 0}개"><span>${d.getDate()}</span>${b?.n ? `<span class="n">${b.n}</span>` : ''}${(b?.ev || []).slice(0, 2).map(t => `<span class="e">📅 ${esc(t)}</span>`).join('')}</button>`;
+    html += `<button class="day${d.getMonth() !== mo ? ' out' : ''}${k === today ? ' today' : ''}${k === st.calDay ? ' on' : ''}" data-k="${k}" aria-label="${fmtDay(k)} 메모 ${b?.n || 0}개"><span>${d.getDate()}</span>${b?.n ? `<span class="n">${b.n}개</span>` : ''}${(b?.ev || []).slice(0, 2).map(t => `<span class="e">${esc(t)}</span>`).join('')}</button>`;
   }
   $('#calGrid').innerHTML = html;
   const box = $('#calDay');
@@ -266,43 +324,39 @@ function renderCal() {
   const arr = sortMemos(mine.filter(m => dayKey(m.createdAt) === st.calDay || m.eventDate === st.calDay));
   box.innerHTML = `<div class="daysep">${fmtDay(st.calDay)}</div>` + (arr.map(m => memoHTML(m, g)).join('') || '<div class="empty">메모 없음</div>');
 }
-function updateActionBar() {
-  const range = !!(st.from || st.to), n = st.sel.size;
-  $('#actionBar').classList.toggle('hidden', !(st.selecting || range));
-  document.querySelectorAll('.sel-only').forEach(b => b.classList.toggle('hidden', !st.selecting));
-  $('#selInfo').textContent = st.selecting ? `${n}개 선택` : `기간 내 ${filtered(memos).length}개`;
-  $('#actAI').disabled = st.selecting ? n === 0 : !range;
-  $('#actAI').style.opacity = $('#actAI').disabled ? .5 : 1;
-  $('#btnSelect').classList.toggle('on', st.selecting);
+function renderHeader() {
+  const g = curGroup();
+  $('#gTitle').textContent = st.tab === 'cal' ? `${g.name} · 달력` : g.name;
+  $('#gSub').textContent = g.shared ? `메모방 · ${S.userName}` : '개인 메모';
+  $('#hMain').classList.toggle('hidden', st.selecting || st.searching);
+  $('#hSearch').classList.toggle('hidden', !st.searching || st.selecting);
+  $('#hSel').classList.toggle('hidden', !st.selecting);
+  $('#selInfo').textContent = `${st.sel.size}개 선택`;
+  ['actAI', 'actShare', 'actDel'].forEach(id => { $('#' + id).disabled = !st.sel.size; });
+  $('#actMerge').disabled = st.sel.size < 2;
+  editor.dataset.ph = isDesk() ? `${g.name}에 바로 입력하세요 · 첫 줄은 제목 · #태그 · Ctrl+Enter 완료` : '메모 입력 · 첫 줄은 제목';
+}
+function updateEditHead() {
+  const m = st.editingId && memos.find(x => x.id === st.editingId);
+  $('#editLabel').textContent = m ? `${fmtTs(m.createdAt)} 작성${curGroup().shared && m.author ? ' · ' + m.author : ''}` : '새 메모';
+  ['btnHist', 'btnShareOne', 'btnDelOne'].forEach(id => { $('#' + id).style.visibility = m ? '' : 'hidden'; });
 }
 function render() {
   if (st.tab === 'memo') renderList(); else renderCal();
-  if (!$('#filterBar').classList.contains('hidden')) renderTagChips();
-  updateActionBar(); updateSyncDot();
-}
-function renderGroupSel() {
-  $('#groupSel').innerHTML = S.groups.map(g => `<option value="${esc(g.id)}"${g.id === S.currentGroup ? ' selected' : ''}>${g.shared ? '👥 ' : ''}${esc(g.name)}</option>`).join('');
-  $('#editor').dataset.ph = matchMedia('(min-width:900px)').matches ? `${curGroup().name}에 바로 입력하세요  #태그  (Ctrl+Enter 저장)` : '메모 입력…  #태그';
-}
-function renderPresets() {
-  $('#presetBar').innerHTML = S.presets.map(p => `<button class="chip" data-p="${esc(p.id)}">${p.type === 'check' ? '✅ ' : p.type === 'checklist' ? '☑ ' : ''}${esc(p.label)}</button>`).join('');
-  $('#presetBar').classList.toggle('hidden', !S.presets.length);
+  renderHeader(); updateEditHead(); updateSyncDot();
 }
 function applySettings() {
   const r = document.documentElement.style, f = S.fmt;
-  r.setProperty('--f-font', FONTS[f.font] || FONTS.pretendard); r.setProperty('--f-size', f.size + 'px'); r.setProperty('--f-lh', f.lh);
+  r.setProperty('--f-font', FONTS[f.font] || FONTS.base); r.setProperty('--f-size', f.size + 'px'); r.setProperty('--f-lh', f.lh);
   r.setProperty('--f-ls', f.ls + 'px'); r.setProperty('--f-px', f.px + 'px'); r.setProperty('--f-py', f.py + 'px');
-  $('#composer').className = $('#composer').className.replace(/\bw-\w+/g, '').trim() + ' w-' + S.desktopWidth;
-  $('#sortSel').value = S.sort;
-  $('#sortDir').textContent = S.sortDir === 'asc' ? '↑ 오래된→최신' : '↓ 최신→오래된';
-  $('#btnView').textContent = S.layout === 'card' ? '☰' : '▦';
-  $('#btnSync').classList.toggle('hidden', !S.sync.enabled);
-  renderGroupSel(); renderPresets();
+  const c = $('#composer'); c.classList.remove('w-narrow', 'w-wide', 'w-full'); c.classList.add('w-' + S.desktopWidth);
+  renderHeader();
 }
 
 /* ---------- 공용 UI ---------- */
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2200); }
 function sheet(title, bodyHTML, cls = '') {
+  closePop();
   const wrap = document.createElement('div'); wrap.className = 'modal ' + cls;
   wrap.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">${title ? `<h2>${esc(title)}</h2>` : ''}${bodyHTML}</div>`;
   $('#modalRoot').append(wrap);
@@ -317,7 +371,7 @@ const confirmSheet = (msg, ok = '확인') => new Promise(res => {
   s.el.querySelector('#cOk').onclick = () => { s.close(); res(true); };
   const obs = new MutationObserver(() => { if (!s.el.isConnected) { obs.disconnect(); res(false); } }); obs.observe($('#modalRoot'), { childList: true });
 });
-function viewImage(src) { const s = sheet('', `<img src="${src}" alt="사진 크게 보기">`, 'viewer'); s.el.style.background = 'none'; s.el.onclick = s.close; }
+function viewImage(src) { const s = sheet('', `<img src="${src}" alt="사진 크게 보기">`, 'viewer'); s.el.onclick = s.close; }
 function download(name, text, type = 'application/json') {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
@@ -326,9 +380,90 @@ async function shareText(text) {
   if (navigator.share) { try { await navigator.share({ text }); return; } catch (e) { if (e.name === 'AbortError') return; } }
   try { await navigator.clipboard.writeText(text); toast('클립보드에 복사됨'); } catch { toast('복사 실패'); }
 }
-const memoPlain = m => `[${fmtTs(m.createdAt)}]${curGroup().shared && m.author ? ' ' + m.author : ''}\n${mtext(m)}`;
+const memoPlain = m => `[${fmtTs(m.createdAt)}]${groupOf(m.groupId).shared && m.author ? ' ' + m.author : ''}\n${mtext(m)}`;
 
-/* ---------- 작성기 ---------- */
+/* 팝오버 메뉴 (☰, 메모방, +) */
+const mi = (act, icon, label, extra = '', cls = '') => `<button class="mi ${cls}" data-act="${esc(act)}" role="menuitem">${ico(icon)}<span>${label}</span>${extra}</button>`;
+function pop(anchor, html, { align = 'start', keepFocus = false, onAct } = {}) {
+  closePop();
+  const bg = document.createElement('div'), p = document.createElement('div');
+  bg.className = 'pop-bg'; p.className = 'pop'; p.setAttribute('role', 'menu'); p.innerHTML = html;
+  $('#modalRoot').append(bg, p);
+  const r = anchor.getBoundingClientRect(), w = p.offsetWidth;
+  let left = align === 'center' ? r.left + r.width / 2 - w / 2 : align === 'end' ? r.right - w : r.left;
+  p.style.left = Math.max(8, Math.min(innerWidth - w - 8, left)) + 'px';
+  if (r.top < innerHeight / 2) p.style.top = r.bottom + 4 + 'px'; else p.style.bottom = innerHeight - r.top + 4 + 'px';
+  if (keepFocus) [bg, p].forEach(x => x.addEventListener('pointerdown', e => { if (!e.target.closest('input,select,textarea')) e.preventDefault(); })); // 입력창 포커스(키보드) 유지
+  bg.onclick = closePop;
+  p.onclick = e => { const b = e.target.closest('[data-act]'); if (!b) return; closePop(); onAct?.(b.dataset.act); };
+  anchor.classList.add('on');
+  closePop.cur = { bg, p, anchor };
+}
+function closePop() { const c = closePop.cur; if (!c) return; c.bg.remove(); c.p.remove(); c.anchor.classList.remove('on'); closePop.cur = null; }
+
+function openMainMenu() {
+  const n = pendingList().length;
+  const syncSub = !S.sync.enabled ? '꺼짐' : st.syncing ? '진행 중' : SS._err ? '오류' : n ? `대기 ${n}건` : SS._last ? fmtHM(SS._last) : '';
+  pop($('#btnMenu'), [
+    st.tab === 'cal' ? mi('memo', 'list', '메모 목록') : mi('cal', 'cal', '달력'),
+    mi('select', 'checks', '여러 개 선택'),
+    mi('ai', 'ai', 'AI 요약'),
+    mi('sync', 'sync', '지금 동기화', `<small>${esc(syncSub)}</small>`),
+    '<hr>',
+    Upd.ready ? mi('update', 'dl', '새 버전으로 업데이트', '', 'acc') : '',
+    mi('settings', 'set', '설정'),
+  ].join(''), {
+    onAct: async a => {
+      if (a === 'cal' || a === 'memo') setTab(a);
+      else if (a === 'select') { if (st.tab !== 'memo') setTab('memo'); setSelecting(true); }
+      else if (a === 'ai') openAI();
+      else if (a === 'sync') { if (!S.sync.enabled) { toast('동기화가 꺼져 있습니다'); openSettings('동기화 (GitHub)'); } else { await flushEdit(); syncNow('manual'); } }
+      else if (a === 'update') applyUpdate();
+      else if (a === 'settings') openSettings();
+    },
+  });
+}
+function openGroupMenu() {
+  pop($('#groupBtn'), '<div class="cap">메모방</div>' + S.groups.map(g => `<button class="mi${g.id === S.currentGroup ? ' cur' : ''}" data-act="g:${esc(g.id)}" role="menuitem">${ico(g.shared ? 'users' : 'user')}<span class="two"><span>${esc(g.name)}</span><small>${g.shared ? `메모방 · ${esc(S.userName)}` : '개인 메모'}</small></span>${g.id === S.currentGroup ? `<small>${ico('check')}</small>` : ''}</button>`).join('')
+    + '<hr>' + mi('groups', 'set', '메모방 관리'), {
+    align: 'center',
+    onAct: a => { if (a === 'groups') openSettings('메모방 · 공유'); else if (a.startsWith('g:')) switchGroup(a.slice(2)); },
+  });
+}
+function openPlusMenu() {
+  const qs = S.presets.map(p => `<button class="chip" data-act="p:${esc(p.id)}">${esc(p.label)}</button>`).join('');
+  const ev = $('#evDate').value;
+  const fullLabel = isDesk() ? ($('#app').classList.contains('focus') ? '목록 다시 보기' : '전체화면으로 쓰기') : (st.expanded ? '작게 쓰기' : '전체화면으로 쓰기');
+  pop($('#btnPlus'), [
+    mi('new', 'new', '새 메모'),
+    mi('full', 'full', fullLabel),
+    mi('chk', 'checks', '체크리스트'),
+    mi('tag', 'hash', '태그 넣기'),
+    mi('ev', 'cal', '일정일 지정', ev ? `<small>${ev}</small>` : ''),
+    '<hr><div class="cap">퀵슬롯</div>',
+    qs ? `<div class="qs">${qs}</div>` : '',
+    mi('qsEdit', 'zap', '퀵슬롯 등록·편집'),
+  ].join(''), {
+    keepFocus: true,
+    onAct: a => {
+      if (a === 'new') finishMemo({ focus: true });
+      else if (a === 'full') { if (isDesk()) $('#app').classList.toggle('focus'); else setExpanded(!st.expanded); editor.focus(); }
+      else if (a === 'chk') { editor.focus(); document.execCommand('insertHTML', false, '<div class="chk"><br></div>'); onEditorInput(); }
+      else if (a === 'tag') insertText('#');
+      else if (a === 'ev') pickEventDate();
+      else if (a === 'qsEdit') openSettings('퀵슬롯');
+      else if (a.startsWith('p:')) { const p = S.presets.find(x => x.id === a.slice(2)); if (p) handlePreset(p); }
+    },
+  });
+}
+function pickEventDate() {
+  const s = sheet('일정일 지정', `<p class="note">달력에서 이 날짜에 메모가 표시됩니다.</p><input type="date" id="evIn" value="${esc($('#evDate').value)}" style="width:100%"><div class="row"><button class="btn" id="evClr">지우기</button><button class="btn pri" id="evOk">확인</button></div>`);
+  const set = v => { $('#evDate').value = v; st.dirty = true; flushEdit(); s.close(); editor.focus({ preventScroll: true }); };
+  s.el.querySelector('#evOk').onclick = () => set(s.el.querySelector('#evIn').value);
+  s.el.querySelector('#evClr').onclick = () => set('');
+}
+
+/* ---------- 작성기: 입력하면 바로 메모 생성·자동 저장 ---------- */
 const editor = $('#editor');
 function insertText(text) {
   editor.focus();
@@ -339,48 +474,93 @@ function insertText(text) {
 }
 function onEditorInput() {
   st.dirty = true;
-  if (!st.editingId) localStorage.setItem('sm.draft', editor.innerHTML);
+  clearTimeout(st.persistT); st.persistT = setTimeout(flushEdit, 600);
+}
+let flushing = Promise.resolve();
+const flushEdit = () => { clearTimeout(st.persistT); return (flushing = flushing.then(doFlush).catch(e => console.error(e))); };
+async function doFlush() {
+  if (!st.dirty) return;
+  if (!st.editingId) { // 첫 입력 → 새 메모 생성
+    const html = sanitize(editor.innerHTML);
+    if (!textOf(html) && !st.images.length) { st.dirty = false; return; }
+    const m = newMemo(html, { images: [...st.images], eventDate: $('#evDate').value || null });
+    st.editingId = m.id; st.createdNow = true; st.dirty = false; st.snapAt = Date.now();
+    st.scrollBottom = S.sortDir === 'asc';
+    await upsert(m, false); render(); return;
+  }
+  const m = memos.find(x => x.id === st.editingId);
+  if (!m || m.deleted) { st.dirty = false; return; }
+  const now = Date.now(); // 편집 시작 직전 상태와, 오래 편집하면 10분마다 이력 보관
+  if (!st.snapAt || now - st.snapAt > REV_GAP) { st.snapAt = now; await Revs.add(m); }
+  m.body = sanitize(editor.innerHTML); m.images = [...st.images]; m.eventDate = $('#evDate').value || null; finalizeTags(m);
+  st.dirty = false; await upsert(m); render();
 }
 function renderAttach() {
-  $('#attachBox').innerHTML = st.images.map((src, i) => `<div class="a"><img src="${src}" alt="첨부 ${i + 1}"><button class="x" data-i="${i}" aria-label="첨부 삭제">✕</button><button class="ocr" data-i="${i}">OCR</button></div>`).join('');
+  $('#attachBox').innerHTML = st.images.map((src, i) => `<div class="a"><img src="${src}" alt="첨부 ${i + 1}"><button class="x" data-i="${i}" aria-label="첨부 삭제">${ico('x')}</button><button class="ocr" data-i="${i}">글자 인식</button></div>`).join('');
 }
+function setExpanded(on) { st.expanded = on; $('#composer').classList.toggle('expanded', on); }
 function resetComposer() {
-  st.editingId = null; st.images = []; st.dirty = false;
-  editor.innerHTML = ''; $('#evDate').value = ''; localStorage.removeItem('sm.draft');
-  $('#editLabel').textContent = '새 메모';
-  $('#btnDelOne').classList.add('hidden'); $('#btnShareOne').classList.add('hidden');
-  $('#composer').classList.remove('expanded');
-  renderAttach();
+  clearTimeout(st.persistT);
+  st.editingId = null; st.images = []; st.dirty = false; st.createdNow = false; st.snapAt = 0;
+  editor.innerHTML = ''; $('#evDate').value = '';
+  setExpanded(false); renderAttach(); updateEditHead();
 }
-async function persistEditing() { // 편집 중인 메모를 닫지 않고 저장
-  const m = memos.find(x => x.id === st.editingId); if (!m) return;
-  m.body = sanitize(editor.innerHTML); m.images = st.images; m.eventDate = $('#evDate').value || null; finalizeTags(m);
-  await upsert(m); st.dirty = false;
+async function closeCurrent() { // 저장하고, 방금 만든 빈 메모는 지움
+  await flushEdit();
+  const m = st.editingId && memos.find(x => x.id === st.editingId);
+  if (m && st.createdNow && !m.deleted && !textOf(m.body) && !(m.images || []).length) { tombstone(m); await upsert(m); }
 }
-async function saveComposer() {
-  const html = sanitize(editor.innerHTML);
-  if (!textOf(html) && !st.images.length) { if (st.editingId) resetComposer(); render(); return; }
-  if (st.editingId) { await persistEditing(); toast('저장됨'); }
-  else { await upsert(newMemo(html, { images: st.images, eventDate: $('#evDate').value || null }), false); st.scrollBottom = S.sortDir === 'asc'; }
-  resetComposer(); render(); editor.focus({ preventScroll: true });
+async function finishMemo({ focus = false } = {}) { // 작성 완료 → 다음 입력은 새 메모
+  await closeCurrent(); resetComposer(); render();
+  if (focus) editor.focus({ preventScroll: true });
+  maybeApplyUpdate();
 }
 async function openMemo(id) {
-  if (st.tab !== 'memo') setTab('memo');
-  if (st.dirty && st.editingId && st.editingId !== id) await persistEditing();
-  const m = memos.find(x => x.id === id); if (!m) return;
-  st.editingId = id; st.images = [...(m.images || [])]; st.dirty = false;
-  editor.innerHTML = m.body; $('#evDate').value = m.eventDate || '';
-  $('#editLabel').textContent = `${fmtTs(m.createdAt)} 작성${curGroup().shared && m.author ? ' · ' + m.author : ''} · 편집 중`;
-  $('#btnDelOne').classList.remove('hidden'); $('#btnShareOne').classList.remove('hidden');
-  if (!matchMedia('(min-width:900px)').matches) $('#composer').classList.add('expanded');
-  renderAttach(); render();
-  editor.focus({ preventScroll: true });
-  const r = document.createRange(); r.selectNodeContents(editor); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r);
+  st.opening = true;
+  try {
+    if (st.tab !== 'memo') setTab('memo');
+    if (st.editingId !== id) {
+      await closeCurrent();
+      const m = memos.find(x => x.id === id); if (!m) return;
+      st.editingId = id; st.images = [...(m.images || [])]; st.dirty = false; st.createdNow = false; st.snapAt = 0;
+      editor.innerHTML = m.body; $('#evDate').value = m.eventDate || '';
+      renderAttach();
+    }
+    if (!isDesk()) setExpanded(true);
+    render();
+    editor.focus({ preventScroll: true });
+    const r = document.createRange(); r.selectNodeContents(editor); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r);
+  } finally { st.opening = false; }
+}
+async function switchGroup(id) {
+  if (id === S.currentGroup) return;
+  await finishMemo();
+  S.currentGroup = id; st.sel.clear(); saveSettings(); st.scrollBottom = true; render();
 }
 async function deleteMemos(ids) {
   const arr = ids.map(id => memos.find(m => m.id === id)).filter(Boolean);
   if (!await confirmSheet(`${arr.length}개 메모를 삭제할까요?`, '삭제')) return false;
   arr.forEach(tombstone); await upsertMany(arr); return true;
+}
+
+/* 수정 이력 */
+async function openHistory() {
+  await flushEdit();
+  const m = memos.find(x => x.id === st.editingId); if (!m) return;
+  const list = (await Revs.list(m.id)).slice().reverse();
+  const s = sheet('수정 이력', list.length
+    ? `<p class="note">고치기 전 내용과 다른 기기에서 덮어쓰기 전 내용을 이 기기에 보관합니다 (메모당 최근 ${REV_MAX}개).</p><div class="pick">${list.map((r, i) => `<button data-i="${i}"><b>${esc(fmtFull(r.t))}</b>${r.by ? ` · ${esc(r.by)}` : ''}<small>${esc(textOf(r.body).replace(/\s+/g, ' ').slice(0, 80))}</small></button>`).join('')}</div><div class="row"><button class="btn" data-x>닫기</button></div>`
+    : '<p class="note">아직 이전 버전이 없습니다. 메모를 고치면 고치기 전 내용이 여기에 보관됩니다.</p><div class="row"><button class="btn" data-x>닫기</button></div>');
+  s.el.querySelector('.pick')?.addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (!b) return; s.close(); previewRev(m, list[+b.dataset.i]); });
+}
+function previewRev(m, r) {
+  const s = sheet(`${fmtFull(r.t)} 버전`, `<div class="revview content">${sanitize(r.body)}</div><div class="row"><button class="btn" data-x>닫기</button><button class="btn pri" id="rvOk">이 버전으로 되돌리기</button></div>`);
+  s.el.querySelector('#rvOk').onclick = async () => {
+    await Revs.add(m); // 되돌리기 전 내용도 이력에 남김
+    m.body = sanitize(r.body); finalizeTags(m); await upsert(m);
+    if (st.editingId === m.id) { editor.innerHTML = m.body; st.dirty = false; st.snapAt = Date.now(); }
+    s.close(); render(); toast('이전 버전으로 되돌렸습니다');
+  };
 }
 
 /* 이미지·OCR */
@@ -399,7 +579,7 @@ function resizeImage(file, max = 1600, q = 0.75) {
 }
 async function addImages(files) {
   for (const f of files) { if (!f.type.startsWith('image/')) continue; try { st.images.push(await resizeImage(f)); } catch (e) { toast(e.message); } }
-  st.dirty = true; renderAttach();
+  st.dirty = true; renderAttach(); flushEdit();
 }
 let tessP;
 const loadTess = () => tessP ||= new Promise((res, rej) => {
@@ -415,13 +595,13 @@ async function runOCR(i, btn) {
     const text = data.text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     if (text) insertText((mtext({ id: '_', body: editor.innerHTML }) ? '\n' : '') + text); else toast('인식된 글자가 없습니다');
   } catch (e) { toast(e.message || 'OCR 실패'); }
-  btn.textContent = 'OCR'; btn.disabled = false;
+  btn.textContent = '글자 인식'; btn.disabled = false;
 }
 
 /* 음성 입력 (Web Speech API) */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null;
-function vstatus(msg, isErr) { const v = $('#vstatus'); v.textContent = msg || ''; v.classList.toggle('hidden', !msg); v.dataset.err = isErr ? '1' : ''; }
+function vstatus(msg, isErr) { const v = $('#vstatus'); v.textContent = msg || ''; v.classList.toggle('hidden', !msg); v.dataset.err = isErr ? '1' : ''; if (isErr) { clearTimeout(vstatus.t); vstatus.t = setTimeout(() => vstatus(''), 5000); } }
 function toggleMic() {
   if (rec) { rec.stop(); return; }
   if (!SR) { vstatus('이 브라우저는 음성 인식을 지원하지 않습니다 (Chrome·Safari 권장)', true); return; }
@@ -432,11 +612,11 @@ function toggleMic() {
       const r = e.results[i];
       if (r.isFinal) insertText(r[0].transcript.trim() + ' '); else interim += r[0].transcript;
     }
-    vstatus('🎙 ' + (interim || '듣는 중…'));
+    vstatus('듣는 중 · ' + (interim || '말씀하세요'));
   };
-  rec.onerror = e => vstatus(e.error === 'not-allowed' || e.error === 'service-not-allowed' ? '마이크 권한이 필요합니다. 🎤 버튼을 눌러 다시 시도하세요' : e.error === 'no-speech' ? '음성이 감지되지 않았습니다' : '음성 인식 오류: ' + e.error, true);
+  rec.onerror = e => vstatus(e.error === 'not-allowed' || e.error === 'service-not-allowed' ? '마이크 권한이 필요합니다. 마이크 버튼을 눌러 다시 시도하세요' : e.error === 'no-speech' ? '음성이 감지되지 않았습니다' : '음성 인식 오류: ' + e.error, true);
   rec.onend = () => { rec = null; $('#btnMic').classList.remove('rec'); if (!$('#vstatus').dataset.err) vstatus(''); };
-  try { rec.start(); $('#btnMic').classList.add('rec'); vstatus('🎙 듣는 중…'); } catch (e) { rec = null; vstatus('음성 인식을 시작할 수 없습니다: ' + e.message, true); }
+  try { rec.start(); $('#btnMic').classList.add('rec'); vstatus('듣는 중 · 말씀하세요'); } catch (e) { rec = null; vstatus('음성 인식을 시작할 수 없습니다: ' + e.message, true); }
 }
 
 /* 서식 툴바 (선택 후 우클릭/길게 누르기) */
@@ -445,8 +625,8 @@ const coarse = matchMedia('(pointer:coarse)');
 function showFmt(x, y) {
   fmtbar.classList.remove('hidden');
   const w = fmtbar.offsetWidth, h = fmtbar.offsetHeight;
-  fmtbar.style.left = Math.max(6, Math.min(innerWidth - w - 6, x - w / 2)) + 'px';
-  fmtbar.style.top = Math.max(6, Math.min(innerHeight - h - 6, y)) + 'px';
+  fmtbar.style.left = Math.max(8, Math.min(innerWidth - w - 8, x - w / 2)) + 'px';
+  fmtbar.style.top = Math.max(8, Math.min(innerHeight - h - 8, y)) + 'px';
 }
 const hideFmt = () => fmtbar.classList.add('hidden');
 function selInEditor() { const s = getSelection(); return s.rangeCount && !s.isCollapsed && editor.contains(s.anchorNode) ? s.getRangeAt(0) : null; }
@@ -483,17 +663,17 @@ function moveSelection(inner, range) {
 <label class="opt"><input type="radio" name="mv" value="move" checked> 잘라서 이동</label>
 <label class="opt"><input type="radio" name="mv" value="copy"> 복사</label>
 <label class="opt"><input type="checkbox" id="mvTs" checked> 붙일 때 현재 시각 표시</label>
-<div class="row" style="justify-content:flex-start"><button class="btn pri" id="mvNew">＋ 새 메모로 분리</button></div>
+<div class="row" style="justify-content:flex-start"><button class="btn pri" id="mvNew">새 메모로 분리</button></div>
 <p class="note">또는 합칠 메모 선택</p><div class="pick">${memoPicker(st.editingId) || '<div class="empty">다른 메모가 없습니다</div>'}</div>
 <div class="row"><button class="btn" data-x>취소</button></div>`);
   const done = async target => {
     const move = s.el.querySelector('[name=mv]:checked').value === 'move';
     const piece = s.el.querySelector('#mvTs').checked ? `<div class="segp"><time>${esc(fmtTs(Date.now()))}</time>${inner}</div>` : `<div>${inner}</div>`;
-    if (target) { target.body = sanitize(target.body + piece); finalizeTags(target); await upsert(target); }
+    if (target) { await Revs.add(target); target.body = sanitize(target.body + piece); finalizeTags(target); await upsert(target); }
     else await upsert(newMemo(inner), false);
     if (move) {
       const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); document.execCommand('delete');
-      onEditorInput(); if (st.editingId) await persistEditing();
+      onEditorInput(); await flushEdit();
     }
     s.close(); render(); toast(target ? '메모에 합쳤습니다' : '새 메모로 분리했습니다');
   };
@@ -501,14 +681,14 @@ function moveSelection(inner, range) {
   s.el.querySelector('.pick').onclick = e => { const b = e.target.closest('[data-id]'); if (b) done(memos.find(m => m.id === b.dataset.id)); };
 }
 
-/* 프리셋 퀵버튼 */
+/* 퀵슬롯 (프리셋) */
 async function quickMemo(text, p) {
   await upsert(newMemo(esc(text) + (p.tag ? ` #${esc(p.tag)}` : '')), false);
   st.scrollBottom = S.sortDir === 'asc'; render(); toast(`${text} — 기록됨`);
 }
 function handlePreset(p) {
   const opts = String(p.options || '').split(',').map(x => x.trim()).filter(Boolean);
-  if (p.type === 'check') return quickMemo(`✅ ${p.label} 완료`, p);
+  if (p.type === 'check') return quickMemo(`${p.label} 완료`, p);
   if (p.type === 'checklist') {
     const items = opts.length ? opts : ['', ''];
     editor.focus();
@@ -520,17 +700,18 @@ function handlePreset(p) {
     s.el.querySelector('.pick').onclick = e => { const b = e.target.closest('[data-i]'); if (b) { s.close(); quickMemo(`${p.label}: ${opts[b.dataset.i]}`, p); } };
     return;
   }
-  const s = sheet(p.label, `<div class="f" style="border:0"><span>값</span><span class="inl"><input type="number" inputmode="decimal" id="pv" autofocus> ${esc(p.unit || '')}</span></div><div class="row"><button class="btn" data-x>취소</button><button class="btn pri" id="pOk">기록</button></div>`);
+  const s = sheet(p.label, `<div class="f"><span>값</span><span class="inl"><input type="number" inputmode="decimal" id="pv"> ${esc(p.unit || '')}</span></div><div class="row"><button class="btn" data-x>취소</button><button class="btn pri" id="pOk">기록</button></div>`);
   const inp = s.el.querySelector('#pv'); setTimeout(() => inp.focus(), 50);
   const ok = () => { if (inp.value === '') return; s.close(); quickMemo(`${p.label}: ${inp.value}${p.unit || ''}`, p); };
   s.el.querySelector('#pOk').onclick = ok; inp.onkeydown = e => { if (e.key === 'Enter') ok(); };
 }
 
 /* ---------- 선택·병합 ---------- */
-function setSelecting(on) { st.selecting = on; if (!on) st.sel.clear(); render(); }
+async function setSelecting(on) { if (on) await finishMemo(); st.selecting = on; if (!on) st.sel.clear(); render(); }
 function toggleSel(id) { st.sel.has(id) ? st.sel.delete(id) : st.sel.add(id); render(); }
+const selectedMemos = () => [...st.sel].map(id => memos.find(m => m.id === id)).filter(Boolean).sort((a, b) => a.createdAt - b.createdAt);
 function openMerge() {
-  const list = [...st.sel].map(id => memos.find(m => m.id === id)).filter(Boolean);
+  const list = selectedMemos();
   if (list.length < 2) return toast('2개 이상 선택하세요');
   const s = sheet('메모 병합', `<p class="note">${list.length}개 메모를 작성시간 순서로 하나로 합칩니다.</p>
 <label class="opt"><input type="radio" name="mts" value="prefix" checked> 작성시간을 각 내용 맨 앞에 표시</label>
@@ -612,38 +793,44 @@ async function aiTest(p) {
   return p === 'claude' ? (j.data || []).map(m => m.id)
     : (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace(/^models\//, ''));
 }
-function aiTargets() {
-  const list = st.selecting && st.sel.size ? [...st.sel].map(id => memos.find(m => m.id === id)).filter(Boolean) : filtered(memos);
-  return [...list].sort((a, b) => a.createdAt - b.createdAt);
-}
 function buildPrompt(list, instruction) {
-  const shared = curGroup().shared;
   const items = list.map(m => {
-    const lines = mtext(m).split('\n'); const title = titleOf(m);
+    const lines = mtext(m).split('\n'); const title = titleOf(m), shared = groupOf(m.groupId).shared;
     const rest = lines.slice(lines.findIndex(l => l.trim()) + 1).join('\n').trim();
     return `[작성일] ${fmtFull(m.createdAt)}${shared && m.author ? ` (작성자: ${m.author})` : ''}${m.eventDate ? ` [일정일] ${m.eventDate}` : ''}\n[제목] ${title}\n[본문]\n${rest || '(제목만 있음)'}${m.tags.length ? `\n[태그] ${m.tags.map(t => '#' + t).join(' ')}` : ''}`;
   }).join('\n\n---\n\n');
   const period = list.length ? `${fmtFull(list[0].createdAt)} ~ ${fmtFull(list[list.length - 1].createdAt)}` : '';
   return `${instruction}\n\n<memos count="${list.length}" period="${period}">\n${items}\n</memos>`;
 }
-function openAI() {
-  const list = aiTargets(); if (!list.length) return toast('요약할 메모가 없습니다');
-  const p = S.ai.provider;
+async function openAI() {
+  await flushEdit();
+  const p = S.ai.provider, g = curGroup(), selList = st.selecting && st.sel.size ? selectedMemos() : null;
   const s = sheet('AI로 취합 요약', `
-<p class="note">${list.length}개 메모 · ${fmtFull(list[0].createdAt)} ~ ${fmtFull(list[list.length - 1].createdAt)} · ${AI_INFO[p].name} (${esc(S.ai.model[p])})<br>
-메모 본문은 이 기기에서 ${AI_INFO[p].name} API로 직접 전송됩니다.${Secrets.has(p) ? '' : ' <b style="color:var(--danger)">API 키 미등록</b>'}</p>
-<div class="f" style="border:0"><span>요약 방식</span><select id="aiKind"><option value="general">일반 요약</option><option value="care">간병·건강 기록 리포트</option><option value="todo">할 일 추출</option><option value="custom">직접 입력</option></select></div>
-<textarea id="aiInst" rows="3" style="width:100%;border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:8px"></textarea>
+<p class="note" id="aiInfo"></p>
+${selList ? '' : `<div class="f"><span>기간 (${esc(g.name)})</span><span class="inl"><input type="date" id="aiFrom" value="${dayKey(Date.now() - 6 * 864e5)}"> ~ <input type="date" id="aiTo" value="${dayKey(Date.now())}"></span></div>`}
+<div class="f"><span>요약 방식</span><select id="aiKind"><option value="general">일반 요약</option><option value="care">간병·건강 기록 리포트</option><option value="todo">할 일 추출</option><option value="custom">직접 입력</option></select></div>
+<textarea id="aiInst" rows="3"></textarea>
 <div class="row"><button class="btn" data-x>닫기</button><button class="btn pri" id="aiGo">요약 시작</button></div>
 <div class="ai-out hidden" id="aiOut" aria-live="polite"></div><div class="ai-err hidden" id="aiErr"></div>
 <div class="row hidden" id="aiDone"><button class="btn" id="aiCopy">클립보드 복사</button><button class="btn pri" id="aiSave">새 메모로 저장</button></div>`);
   const $s = q => s.el.querySelector(q), kind = $s('#aiKind'), inst = $s('#aiInst');
+  const targets = () => {
+    if (selList) return selList;
+    const from = $s('#aiFrom').value, to = $s('#aiTo').value;
+    return memos.filter(m => !m.deleted && m.groupId === g.id && (!from || dayKey(m.createdAt) >= from) && (!to || dayKey(m.createdAt) <= to)).sort((a, b) => a.createdAt - b.createdAt);
+  };
+  const info = () => {
+    const l = targets();
+    $s('#aiInfo').innerHTML = `<b>${l.length}개 메모</b>${l.length ? ` · ${fmtFull(l[0].createdAt)} ~ ${fmtFull(l[l.length - 1].createdAt)}` : ''} · ${AI_INFO[p].name} (${esc(S.ai.model[p])})<br>메모 본문은 이 기기에서 ${AI_INFO[p].name} API로 직접 전송됩니다.${Secrets.has(p) ? '' : ' <span class="errmsg">API 키 미등록</span>'}`;
+  };
+  info(); s.el.querySelectorAll('#aiFrom,#aiTo').forEach(x => { x.onchange = info; });
   kind.value = S.ai.prompt ? 'custom' : 'general';
   const setInst = () => { inst.value = kind.value === 'custom' ? (S.ai.prompt || AI_PROMPTS.general) : AI_PROMPTS[kind.value]; };
   setInst(); kind.onchange = setInst;
-  let ctrl = null, text = '';
+  let ctrl = null, text = '', list = [];
   $s('#aiGo').onclick = async () => {
     if (ctrl) { ctrl.abort(); return; }
+    list = targets(); if (!list.length) return toast('요약할 메모가 없습니다');
     if (kind.value === 'custom') { S.ai.prompt = inst.value; saveSettings(); }
     const out = $s('#aiOut'), err = $s('#aiErr');
     out.classList.remove('hidden'); err.classList.add('hidden'); $s('#aiDone').classList.add('hidden');
@@ -726,11 +913,12 @@ function validPresets(arr) {
 }
 const pendingList = () => memos.filter(m => m.updatedAt > (SS[m.groupId]?.at || 0));
 async function syncNow(kind = 'auto') {
-  if (!S.sync.enabled || st.syncing) return;
+  if (!S.sync.enabled) return;
+  if (st.syncing) { st.syncAgain = true; return; }
   if (!REPO_RE.test(S.sync.repo)) { if (kind === 'manual') toast('설정 › 동기화에서 저장소(owner/repo)를 입력하세요'); return; }
-  if (!navigator.onLine) { SS._err = '오프라인 — 연결되면 다시 시도합니다'; updateSyncDot(); return; }
+  if (!navigator.onLine) { SS._err = '오프라인 — 연결되면 다시 시도합니다'; updateSyncDot(); if (kind === 'manual') toast('오프라인입니다'); return; }
   st.syncing = true; updateSyncDot();
-  const stat = { pulled: 0, pushed: 0 };
+  const stat = { pulled: 0, pushed: 0 }; let editPulled = false;
   try {
     const t0 = Date.now();
     await syncFile(S.sync.repo, 'simplememo/meta.json', '_meta', async (data, sha, prev) => {
@@ -752,7 +940,14 @@ async function syncNow(kind = 'auto') {
           const ids = new Set(remote.map(r => r.id));
           unseen = memos.filter(m => m.groupId === g.id && !ids.has(m.id)).length; // 원격에 없는 로컬 항목 → 올려야 함
           const { pulled } = mergeLists(memos.filter(m => m.groupId === g.id), remote);
-          if (pulled.length) { await DB.putMany(pulled); pulled.forEach(m => { replaceLocal(m); pulledIds.add(m.id); }); stat.pulled += pulled.length; }
+          if (pulled.length) {
+            for (const r of pulled) { // 덮어쓰기 전 로컬 내용은 수정 이력에 보관
+              const l = memos.find(x => x.id === r.id);
+              if (l && l.body !== r.body) await Revs.add(l);
+              if (r.id === st.editingId) { editPulled = true; if (st.dirty || document.activeElement === editor) await Revs.add(r); }
+            }
+            await DB.putMany(pulled); pulled.forEach(m => { replaceLocal(m); pulledIds.add(m.id); }); stat.pulled += pulled.length;
+          }
         }
         const changed = memos.filter(m => m.groupId === g.id && m.updatedAt > (prev.at || 0) && !pulledIds.has(m.id));
         if (sha && !changed.length && !unseen) return null;
@@ -763,11 +958,18 @@ async function syncNow(kind = 'auto') {
       SS[g.id].at = gt0;
     }
     SS._err = null; SS._last = Date.now(); await saveSS();
+    if (editPulled && !st.dirty && document.activeElement !== editor) { // 다른 기기에서 고친 내용을 입력창에 반영
+      const m = memos.find(x => x.id === st.editingId);
+      if (!m || m.deleted) resetComposer(); else { editor.innerHTML = m.body; st.images = [...(m.images || [])]; renderAttach(); }
+    }
     if (stat.pulled) render();
-    if (kind === 'manual' || stat.pulled) toast(`동기화 완료 · 받음 ${stat.pulled} · 보냄 ${stat.pushed}`);
+    if (kind === 'manual') toast(`동기화 완료 · 받음 ${stat.pulled} · 보냄 ${stat.pushed}`);
   } catch (e) {
     SS._err = e.message; await saveSS(); if (kind === 'manual') toast('동기화 실패: ' + e.message);
-  } finally { st.syncing = false; updateSyncDot(); }
+  } finally {
+    st.syncing = false; updateSyncDot();
+    if (st.syncAgain) { st.syncAgain = false; setTimeout(() => syncNow(), 1000); }
+  }
 }
 async function checkRemote() { // 받지 않고 원격 변경 여부만 확인
   const res = [];
@@ -779,30 +981,23 @@ async function checkRemote() { // 받지 않고 원격 변경 여부만 확인
 }
 function updateSyncDot() {
   const d = $('#syncDot'); if (!d) return;
-  const n = pendingList().length;
-  d.className = 'sync-dot ' + (st.syncing ? 'pending' : SS._err ? 'err' : n ? 'pending' : SS._last ? 'ok' : '');
-  $('#btnSync').title = st.syncing ? '동기화 중…' : SS._err ? '동기화 오류: ' + SS._err : `동기화 대기 ${n}건`;
+  const n = S.sync.enabled ? pendingList().length : 0, err = S.sync.enabled && SS._err;
+  d.className = 'sync-dot ' + (err ? 'err' : st.syncing || n ? 'pending' : Upd.ready ? 'upd' : '');
+  $('#btnMenu').title = err ? '동기화 오류: ' + SS._err : st.syncing ? '동기화 중…' : n ? `동기화 대기 ${n}건` : Upd.ready ? '새 버전이 있습니다' : '메뉴';
 }
 function syncStatusHTML() {
   const p = pendingList(), lastChange = p.length ? Math.max(...p.map(m => m.updatedAt)) : 0;
   return `<div class="note">마지막 동기화: <b>${SS._last ? fmtFull(SS._last) : '없음'}</b><br>
-이후 변경: <b>${p.length}건</b>${lastChange ? ` (마지막 변경 ${fmtFull(lastChange)})` : ''}${(S.metaUpdatedAt || 0) > (SS._meta?.at || 0) ? ' · 그룹/프리셋 설정 변경 있음' : ''}
+이후 변경: <b>${p.length}건</b>${lastChange ? ` (마지막 변경 ${fmtFull(lastChange)})` : ''}${(S.metaUpdatedAt || 0) > (SS._meta?.at || 0) ? ' · 메모방/퀵슬롯 설정 변경 있음' : ''}
 ${SS._err ? `<br><span class="errmsg">오류: ${esc(SS._err)}</span>` : ''}</div>`;
 }
-function openSyncSheet() {
-  const s = sheet('동기화', `${syncStatusHTML()}<div id="remoteRes" class="note"></div>
-<div class="row"><button class="btn" data-x>닫기</button><button class="btn" id="sChk">원격 변경 확인</button><button class="btn pri" id="sGo">지금 동기화</button></div>`);
-  s.el.querySelector('#sChk').onclick = async e => {
-    e.target.disabled = true;
-    try { s.el.querySelector('#remoteRes').innerHTML = (await checkRemote()).map(esc).join('<br>'); }
-    catch (err) { s.el.querySelector('#remoteRes').innerHTML = `<span class="errmsg">${esc(err.message)}</span>`; }
-    e.target.disabled = false;
-  };
-  s.el.querySelector('#sGo').onclick = async () => { s.close(); await syncNow('manual'); };
-}
-function onLocalChange() {
+function onLocalChange() { // 실시간 모드: 입력이 멈추면 몇 초 뒤, 계속 쓰는 중이면 20초마다 동기화
   updateSyncDot();
-  if (S.sync.enabled && S.sync.mode === 'onchange') { clearTimeout(st.syncDeb); st.syncDeb = setTimeout(() => syncNow(), Math.max(5, +S.sync.debounce || 60) * 1000); }
+  if (!S.sync.enabled || S.sync.mode !== 'onchange') return;
+  clearTimeout(st.syncDeb);
+  st.syncFirst ||= Date.now();
+  if (Date.now() - st.syncFirst > 20000) { st.syncFirst = 0; syncNow(); return; }
+  st.syncDeb = setTimeout(() => { st.syncFirst = 0; syncNow(); }, Math.max(3, +S.sync.debounce || 5) * 1000);
 }
 function checkSchedule() {
   if (!S.sync.enabled || S.sync.mode !== 'schedule') return;
@@ -812,6 +1007,88 @@ function checkSchedule() {
     const at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), +m[1], +m[2]).getTime();
     if (now >= at && last < at) { syncNow(); return; }
   }
+}
+function setupSync() {
+  clearInterval(st.schedTimer); clearInterval(st.pollTimer);
+  if (S.sync.enabled && S.sync.mode === 'schedule') st.schedTimer = setInterval(checkSchedule, 30000);
+  if (S.sync.enabled && S.sync.mode === 'onchange') st.pollTimer = setInterval(() => { if (!document.hidden) syncNow(); }, 60000); // 다른 사람·기기 변경 받기
+  updateSyncDot();
+}
+
+/* ---------- 앱 업데이트 (서비스 워커) ---------- */
+const Upd = { reg: null, ready: false, applying: false, notified: false };
+async function initSW() {
+  if (!('serviceWorker' in navigator) || !(location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname))) return;
+  const hadCtrl = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if ((hadCtrl || Upd.applying) && !Upd.reloaded) { Upd.reloaded = true; location.reload(); } });
+  try { Upd.reg = await navigator.serviceWorker.register('sw.js'); } catch { return; }
+  const watch = w => w?.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) onUpdateReady(); });
+  if (Upd.reg.waiting && navigator.serviceWorker.controller) onUpdateReady();
+  watch(Upd.reg.installing);
+  Upd.reg.addEventListener('updatefound', () => watch(Upd.reg.installing));
+  setInterval(() => { if (!document.hidden) Upd.reg.update().catch(() => {}); }, 30 * 60 * 1000);
+}
+function onUpdateReady() {
+  Upd.ready = true; updateSyncDot();
+  if (S.autoUpdate) maybeApplyUpdate();
+  else if (!Upd.notified) { Upd.notified = true; toast('새 버전이 있습니다 · 메뉴에서 업데이트'); }
+}
+function maybeApplyUpdate() { // 자동 업데이트: 메모를 쓰고 있지 않을 때만 적용
+  if (!Upd.ready || !S.autoUpdate || st.editingId || st.dirty || textOf(editor.innerHTML) || st.images.length || rec) return;
+  if (!$('#settings').classList.contains('hidden') || $('#modalRoot').children.length) return;
+  applyUpdate();
+}
+async function applyUpdate() {
+  await flushEdit();
+  const w = Upd.reg?.waiting;
+  if (!w) { location.reload(); return; }
+  Upd.applying = true; w.postMessage('SKIP_WAITING');
+}
+async function checkUpdate() {
+  if (!Upd.reg) return 'unsupported';
+  try { await Upd.reg.update(); } catch { return 'offline'; }
+  const w = Upd.reg.installing || Upd.reg.waiting;
+  if (!w) return 'latest';
+  if (w.state !== 'installed') await new Promise(res => { const f = () => { if (w.state === 'installed' || w.state === 'redundant') { w.removeEventListener('statechange', f); res(); } }; w.addEventListener('statechange', f); f(); });
+  if (Upd.reg.waiting) { Upd.ready = true; updateSyncDot(); return 'ready'; }
+  return 'latest';
+}
+
+/* ---------- 웹앱 설치 ---------- */
+async function doInstall() {
+  if (isStandalone()) return toast('이미 앱으로 설치되어 실행 중입니다');
+  if (Install.prompt) { // 안드로이드·윈도우 (Chrome, Edge 등)
+    const p = Install.prompt; Install.prompt = null;
+    p.prompt();
+    const { outcome } = await p.userChoice.catch(() => ({}));
+    if (outcome === 'accepted') toast('설치를 시작했습니다');
+    return;
+  }
+  if (isIOS()) return sheet('홈 화면에 추가', `<p>하단 또는 상단의 <b>[공유(네모 위 화살표)]</b> 버튼을 누른 뒤 <b>[홈 화면에 추가]</b>를 선택해 주세요.</p>
+<div class="howto"><div><b class="n">1</b>${ico('share-ios')}<span>Safari의 <b>공유</b> 버튼</span></div><div><b class="n">2</b>${ico('addhome')}<span><b>홈 화면에 추가</b></span></div><div><b class="n">3</b>${ico('check')}<span>오른쪽 위 <b>추가</b></span></div></div>
+<p class="note">iPhone·iPad는 자동 설치를 지원하지 않습니다. 홈 화면 앱과 Safari는 저장 공간이 따로라서, 설치 후에는 홈 화면 앱으로 쓰세요.</p><div class="row"><button class="btn pri" data-x>확인</button></div>`);
+  sheet('앱 설치', `<p>기본 브라우저(Chrome, Safari 등)에서 접속하거나 브라우저 메뉴의 <b>'앱 설치 / Dock에 추가'</b> 기능을 이용해 주세요.</p><p class="note">카카오톡 등 다른 앱 안에서 열린 화면(인앱 브라우저)에서는 설치할 수 없습니다. 설치 창을 한 번 닫았다면 브라우저가 한동안 다시 띄우지 않을 수 있습니다.</p><div class="row"><button class="btn pri" data-x>확인</button></div>`);
+}
+
+/* ---------- 첫 실행 안내: 메모를 어디에 저장할지 ---------- */
+function openOnboarding() {
+  S.onboarded = true; saveSettings();
+  const s = sheet('Simple Memo', `<p class="note" style="padding-top:0">메모를 어디에 저장할지 골라 주세요. 나중에 설정에서 언제든 바꿀 수 있습니다.</p>
+<label class="f"><span>내 이름</span><input type="text" id="obName" value="${esc(S.userName)}" placeholder="메모방에 표시될 이름"></label>
+<div class="pick" style="margin-top:16px">
+<button data-ob="local"><b>이 기기에만 저장</b><small>바로 시작합니다. 다른 기기와 공유되지 않으며, 브라우저 데이터를 지우면 메모도 지워집니다.</small></button>
+<button data-ob="sync"><b>GitHub로 동기화</b><small>휴대폰·PC 어디서나 같은 메모를 봅니다. 내 비공개 저장소와 토큰이 필요합니다.</small></button>
+<button data-ob="join"><b>초대코드로 메모방 참여</b><small>병간호 기록·가족 기록처럼 다른 사람이 만든 공유 메모방에 들어갑니다.</small></button>
+</div>`);
+  s.el.querySelector('.pick').onclick = e => {
+    const b = e.target.closest('[data-ob]'); if (!b) return;
+    const name = s.el.querySelector('#obName').value.trim();
+    if (name) S.userName = name.slice(0, 40);
+    saveSettings(); s.close(); render();
+    if (b.dataset.ob === 'sync') { S.sync.enabled = true; saveSettings(); openSettings('동기화 (GitHub)'); }
+    else if (b.dataset.ob === 'join') openSettings('메모방 · 공유');
+    else editor.focus({ preventScroll: true });
+  };
 }
 
 /* ---------- 가져오기 / 내보내기 ---------- */
@@ -855,7 +1132,7 @@ async function importFiles(files) {
 /* ---------- 설정 화면 ---------- */
 const getPath = (o, p) => p.split('.').reduce((a, k) => a?.[k], o);
 const setPath = (o, p, v) => { const ks = p.split('.'), last = ks.pop(); ks.reduce((a, k) => a[k], o)[last] = v; };
-const fSel = (l, p, opts) => `<label class="f"><span>${l}</span><select data-s="${p}">${opts.map(([v, t]) => `<option value="${v}"${String(getPath(S, p)) === String(v) ? ' selected' : ''}>${t}</option>`).join('')}</select></label>`;
+const fSel = (l, p, opts) => `<label class="f"><span>${l}</span><select data-s="${p}">${opts.map(([v, t]) => `<option value="${esc(v)}"${String(getPath(S, p)) === String(v) ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
 const fChk = (l, p) => `<label class="f"><span>${l}</span><span><input type="checkbox" data-s="${p}"${getPath(S, p) ? ' checked' : ''}></span></label>`;
 const fTxt = (l, p, ph = '') => `<label class="f"><span>${l}</span><input type="text" data-s="${p}" value="${esc(getPath(S, p))}" placeholder="${esc(ph)}"></label>`;
 const fRange = (l, p, min, max, step, unit) => `<label class="f"><span>${l} <b data-v="${p}">${getPath(S, p)}${unit}</b></span><input type="range" data-s="${p}" data-u="${unit}" min="${min}" max="${max}" step="${step}" value="${getPath(S, p)}"></label>`;
@@ -864,71 +1141,86 @@ function presetRows() {
   return S.presets.map((p, i) => `<tr data-i="${i}"><td><input data-pk="label" value="${esc(p.label)}" aria-label="이름"></td>
 <td><select data-pk="type" aria-label="종류">${[['check', '완료체크'], ['choice', '선택'], ['number', '숫자'], ['checklist', '체크리스트']].map(([v, t]) => `<option value="${v}"${p.type === v ? ' selected' : ''}>${t}</option>`).join('')}</select></td>
 <td><input data-pk="options" value="${esc(p.options)}" placeholder="쉼표로 구분" aria-label="선택지"></td><td><input data-pk="unit" value="${esc(p.unit)}" aria-label="단위"></td>
-<td><input data-pk="tag" value="${esc(p.tag)}" aria-label="태그"></td><td><button class="btn danger" data-pdel="${i}" aria-label="삭제">✕</button></td></tr>`).join('');
+<td><input data-pk="tag" value="${esc(p.tag)}" aria-label="태그"></td><td><button class="ib danger" data-pdel="${i}" aria-label="삭제">${ico('x')}</button></td></tr>`).join('');
 }
 function groupRows() {
-  return S.groups.map((g, i) => `<tr data-i="${i}"><td><input data-gk="name" value="${esc(g.name)}" aria-label="그룹 이름"></td>
+  return S.groups.map((g, i) => `<tr data-i="${i}"><td><input data-gk="name" value="${esc(g.name)}" aria-label="메모방 이름"></td>
 <td style="text-align:center"><input type="checkbox" data-gk="shared"${g.shared ? ' checked' : ''}${g.id === 'me' ? ' disabled' : ''} aria-label="공유"></td>
 <td><input data-gk="repo" value="${esc(g.repo)}" placeholder="${g.id === 'me' ? '기본 저장소' : 'owner/shared-repo'}"${g.id === 'me' ? ' disabled' : ''} aria-label="저장소"></td>
-<td>${g.id === 'me' ? '' : `<button class="btn" data-ginv="${i}">초대코드</button> <button class="btn danger" data-gdel="${i}" aria-label="숨기기">✕</button>`}</td></tr>`).join('');
+<td>${g.id === 'me' ? '' : `<button class="btn" data-ginv="${i}">초대코드</button> <button class="ib danger" data-gdel="${i}" aria-label="숨기기">${ico('x')}</button>`}</td></tr>`).join('');
 }
-function openSettings() {
-  const base = location.href.split(/[?#]/)[0], p = S.ai.provider, info = AI_INFO[p];
+function openSettings(openSec) {
+  const base = location.href.split(/[?#]/)[0], p = S.ai.provider, info = AI_INFO[p], inst = isStandalone();
   const el = $('#settings');
-  el.innerHTML = `<div class="set-wrap"><div class="set-top"><h2>설정</h2><button class="btn pri" id="setClose">닫기</button></div>
-<details class="sec" open><summary>기본</summary>
-${fTxt('사용자 이름', 'userName', '공유 그룹에 표시')}${fChk('공유 그룹에서 작성자 자동 태그', 'autoAuthorTag')}
-${fSel('앱 시작 시', 'startMode', [['text', '타이핑 메모'], ['voice', '음성 메모 바로 시작']])}
-${fSel('레이아웃', 'layout', [['list', '리스트'], ['card', '카드']])}
-${fSel('PC 입력창 폭', 'desktopWidth', [['narrow', '좁게'], ['wide', '넓게'], ['full', '전체화면(왼쪽정렬)']])}
+  closePop();
+  el.innerHTML = `<div class="set-wrap"><div class="set-top"><button class="ib" id="setClose" aria-label="닫기">${ico('back')}</button><h2>설정</h2></div>
+<details class="sec"><summary>기본</summary>
+${fTxt('사용자 이름', 'userName', '메모방에 표시될 이름')}
+${fSel('앱 열 때 보여줄 메모방', 'startGroup', [['last', '마지막으로 본 메모방'], ...S.groups.map(g => [g.id, g.name])])}
+${fSel('앱 시작 시', 'startMode', [['text', '바로 타이핑'], ['voice', '음성 메모 바로 시작']])}
+${fChk('메모방에서 작성자 자동 태그', 'autoAuthorTag')}<div style="height:8px"></div></details>
+<details class="sec"><summary>메모 표시</summary>
+${fSel('메모 모양', 'layout', [['list', '대화 모양'], ['card', '카드 모양']])}
+${fSel('작성일자', 'tsPos', [['head', '메모 맨 앞에 표시'], ['meta', '메모 아래에 작게 표시'], ['none', '표시 안 함']])}
 ${fSel('정렬 기준', 'sort', [['created', '작성시간'], ['updated', '최근 수정'], ['event', '일정일'], ['title', '제목']])}
-${fSel('정렬 방향', 'sortDir', [['asc', '오래된→최신 (최신이 아래)'], ['desc', '최신→오래된 (최신이 위)']])}</details>
+${fSel('정렬 방향', 'sortDir', [['asc', '최신이 아래 (대화처럼)'], ['desc', '최신이 위']])}
+${fSel('PC 입력창 폭', 'desktopWidth', [['narrow', '좁게'], ['wide', '넓게'], ['full', '전체']])}<div style="height:8px"></div></details>
 <details class="sec"><summary>시간 표시</summary>
 <div class="f"><span>표시 항목</span><span class="inl">${[['y', '연'], ['m', '월'], ['d', '일'], ['h', '시'], ['min', '분']].map(([k, t]) => `<label><input type="checkbox" data-s="ts.${k}"${S.ts[k] ? ' checked' : ''}> ${t}</label>`).join(' ')}</span></div>
 ${fChk('12시간제 (AM/PM)', 'hour12')}<div class="note">예시: <b id="tsPrev">${esc(fmtTs(Date.now()))}</b></div></details>
 <details class="sec"><summary>서식</summary>
-${fSel('글꼴', 'fmt.font', [['pretendard', 'Pretendard'], ['system', '시스템 기본'], ['serif', '명조'], ['mono', '고정폭']])}
+${fSel('글꼴', 'fmt.font', [['base', '기본 (Inter · 맑은 고딕)'], ['system', '시스템 기본'], ['serif', '명조'], ['mono', '고정폭']])}
 ${fRange('글자 크기', 'fmt.size', 12, 26, 1, 'px')}${fRange('줄 간격', 'fmt.lh', 1.1, 2.4, 0.1, '')}${fRange('글자 간격', 'fmt.ls', -1, 3, 0.1, 'px')}
 ${fRange('좌우 여백', 'fmt.px', 4, 40, 1, 'px')}${fRange('위아래 여백', 'fmt.py', 2, 30, 1, 'px')}
-<div class="preview memo" style="max-width:100%;align-items:stretch"><div class="body"><div class="content"><h3>미리보기 제목</h3>오늘 점심 <mark>복약 완료</mark>, 수분 <span class="big">500ml</span>\n#간병</div></div></div></details>
-<details class="sec"><summary>프리셋 퀵버튼</summary>
-<div class="note">완료체크: 누르면 바로 "✅ 복약 완료" 기록 · 선택: 선택지 중 하나 기록 · 숫자: 값 입력 후 기록 · 체크리스트: 입력창에 체크리스트 삽입. 태그는 자동으로 붙습니다.</div>
-<table class="ptable"><colgroup><col style="width:20%"><col style="width:19%"><col><col style="width:11%"><col style="width:14%"><col style="width:42px"></colgroup>
+<div class="preview"><div class="memo mine" style="max-width:100%;align-items:stretch"><div class="body"><div class="content">미리보기 제목\n오늘 점심 <mark>복약 완료</mark>, 수분 <span class="big">500ml</span>\n#간병</div></div></div></div></details>
+<details class="sec"><summary>퀵슬롯</summary>
+<div class="note">입력창 왼쪽 + 메뉴에 표시됩니다. 완료체크: 누르면 바로 "복약 완료" 기록 · 선택: 선택지 중 하나 기록 · 숫자: 값 입력 후 기록 · 체크리스트: 입력창에 체크리스트 삽입. 태그는 자동으로 붙습니다.</div>
+<table class="ptable"><colgroup><col style="width:20%"><col style="width:19%"><col><col style="width:11%"><col style="width:14%"><col style="width:44px"></colgroup>
 <thead><tr><th>이름</th><th>종류</th><th>선택지/항목</th><th>단위</th><th>태그</th><th></th></tr></thead><tbody id="pBody">${presetRows()}</tbody></table>
-<button class="btn" id="pAdd">＋ 프리셋 추가</button><div style="height:12px"></div></details>
-<details class="sec"><summary>메모 그룹 · 공유</summary>
-<div class="note">공유 그룹(예: 병간호 기록)은 <b>별도 비공개 저장소</b>를 지정하고 함께 쓸 사람을 그 저장소의 Collaborator로 초대하세요. 기본 저장소를 공유하면 나만의 메모까지 보입니다. 초대코드를 받은 사람은 아래 '참여'로 그룹을 추가합니다.</div>
-<table class="ptable"><colgroup><col style="width:30%"><col style="width:46px"><col><col style="width:130px"></colgroup>
+<button class="btn" id="pAdd">퀵슬롯 추가</button><div style="height:16px"></div></details>
+<details class="sec"><summary>메모방 · 공유</summary>
+<div class="note">공유 메모방(예: 병간호 기록, 가족 기록, 팀 업무)은 <b>별도 비공개 저장소</b>를 지정하고 함께 쓸 사람을 그 저장소의 Collaborator로 초대하세요. 기본 저장소를 공유하면 나의 메모까지 보입니다. 초대코드를 받은 사람은 아래 '참여'로 메모방을 추가합니다.</div>
+<table class="ptable"><colgroup><col style="width:30%"><col style="width:48px"><col><col style="width:136px"></colgroup>
 <thead><tr><th>이름</th><th>공유</th><th>저장소</th><th></th></tr></thead><tbody id="gBody">${groupRows()}</tbody></table>
-<div class="f"><span><button class="btn" id="gAdd">＋ 그룹 추가</button></span><span class="inl"><input type="text" id="gCode" placeholder="초대코드 붙여넣기"><button class="btn" id="gJoin">참여</button></span></div></details>
+<div class="f"><span><button class="btn" id="gAdd">메모방 추가</button></span><span class="inl"><input type="text" id="gCode" placeholder="초대코드 붙여넣기"><button class="btn" id="gJoin">참여</button></span></div></details>
 <details class="sec"><summary>동기화 (GitHub)</summary>
 ${fChk('동기화 사용', 'sync.enabled')}
 ${secretRow('github', 'github_pat_...', 'https://github.com/settings/personal-access-tokens/new', '토큰 발급')}
 ${fTxt('기본 저장소', 'sync.repo', 'owner/simplememo-data')}${fTxt('브랜치', 'sync.branch', 'main')}
-${fSel('동기화 시점', 'sync.mode', [['manual', '수동 (버튼으로만)'], ['onchange', '변경 후 자동 (지연)'], ['open', '앱 열 때·닫을 때'], ['schedule', '지정 시각']])}
-<label class="f"><span>변경 후 대기(초)</span><input type="number" data-s="sync.debounce" min="5" value="${S.sync.debounce}"></label>
+${fSel('동기화 시점', 'sync.mode', [['onchange', '실시간 (쓰는 중 자동 · 1분마다 받기)'], ['open', '앱 열 때·닫을 때'], ['schedule', '지정 시각'], ['manual', '수동 (메뉴의 지금 동기화로만)']])}
+<label class="f"><span>입력 멈춘 뒤 대기(초)</span><input type="number" data-s="sync.debounce" min="3" value="${S.sync.debounce}"></label>
 ${fTxt('지정 시각', 'sync.times', '08:00,20:00')}
-${syncStatusHTML()}
+${syncStatusHTML()}<div id="remoteRes" class="note" style="padding-top:0"></div>
 <div class="note">토큰: Fine-grained token → Repository access에서 데이터 저장소만 선택 → Permissions › Contents: <b>Read and write</b>. 토큰·키는 이 기기에 암호화 저장되며 GitHub 외에는 전송되지 않습니다.</div>
-<div class="row" style="justify-content:flex-start;margin:0 0 14px"><button class="btn pri" id="sNow">지금 동기화</button></div></details>
+<div class="row" style="justify-content:flex-start;margin:0 0 16px;display:flex;gap:8px"><button class="btn" id="sNow">지금 동기화</button><button class="btn" id="sChk">원격 변경 확인</button></div></details>
 <details class="sec"><summary>AI 요약 (내 API 키)</summary>
 ${fSel('제공자', 'ai.provider', [['claude', 'Claude (Anthropic)'], ['gemini', 'Gemini (Google)']])}
 ${secretRow(p, info.ph, info.keyUrl, '키 발급 방법')}
 <label class="f"><span>모델</span><span class="inl"><input type="text" data-s="ai.model.${p}" value="${esc(S.ai.model[p])}" list="modelList"><button class="btn" id="aiTest">연결 테스트</button></span></label>
 <datalist id="modelList"></datalist><div class="note" id="aiTestRes">API 키는 이 브라우저에만 AES-GCM으로 암호화 저장되고, 요약 시 ${info.name} API로만 직접 전송됩니다.</div></details>
 <details class="sec"><summary>가져오기 · 내보내기</summary>
-<div class="row" style="justify-content:flex-start"><button class="btn" id="exJson">전체 백업 (JSON)</button><button class="btn" id="exMd">현재 그룹 Markdown</button><button class="btn" id="exSn">Simplenote용 JSON</button><button class="btn pri" id="imBtn">가져오기</button></div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;padding:8px 0"><button class="btn" id="exJson">전체 백업 (JSON)</button><button class="btn" id="exMd">현재 메모방 Markdown</button><button class="btn" id="exSn">Simplenote용 JSON</button><button class="btn" id="imBtn">가져오기</button></div>
 <input type="file" id="imFile" accept=".json,.txt,.md,.markdown,text/*" multiple hidden>
-<div class="note">가져오기 지원: Simple Memo 백업 JSON, Simplenote 내보내기 JSON, Google Keep(Takeout) JSON, TXT/MD 파일(파일 1개 = 메모 1개).<br>아이폰 메모·삼성노트 → 메모를 '공유 › 파일에 저장(텍스트)' 후 가져오기, 또는 공유 메뉴에서 Simple Memo로 보내기(안드로이드). 메모 상세의 '공유' 버튼으로 다른 메모 앱에 보낼 수 있습니다.</div></details>
-<details class="sec"><summary>빠른 실행 (단축어 · 홈 화면)</summary>
-<div class="note"><b>설치</b>: 아이폰 Safari › 공유 › 홈 화면에 추가 / 안드로이드 Chrome › 메뉴 › 앱 설치.<br>
-<b>아이폰 단축어</b>: 단축어 앱 › 새 단축어 › 'URL 열기'에 아래 주소 → 잠금화면 위젯, 뒷면 탭(설정 › 손쉬운 사용 › 터치 › 뒷면 탭), 동작 버튼에 지정.<br>
+<div class="note">가져오기 지원: Simple Memo 백업 JSON, Simplenote 내보내기 JSON, Google Keep(Takeout) JSON, TXT/MD 파일(파일 1개 = 메모 1개).<br>아이폰 메모·삼성노트 → 메모를 '공유 › 파일에 저장(텍스트)' 후 가져오기, 또는 공유 메뉴에서 Simple Memo로 보내기(안드로이드).</div></details>
+<details class="sec"><summary>앱 설치 · 빠른 실행</summary>
+<div class="f"><span>웹앱 설치</span><span class="inl"><button class="btn pri" id="instBtn"${inst ? ' disabled' : ''}>${inst ? '설치 완료됨' : '웹앱 설치'}</button></span></div>
+<div class="note"><b>아이폰 단축어</b>: 단축어 앱 › 새 단축어 › 'URL 열기'에 아래 주소 → 잠금화면 위젯, 뒷면 탭(설정 › 손쉬운 사용 › 터치 › 뒷면 탭), 동작 버튼에 지정.<br>
 · 바로 입력: <code>${esc(base)}</code><br>· 음성 메모 바로 시작: <code>${esc(base)}?voice=1</code><br>
 · 앱을 거치지 않고 저장: '텍스트 입력 요청' → 'URL 열기' <code>${esc(base)}?add=</code> 뒤에 입력값 연결<br>
-<b>안드로이드</b>: 설치한 앱 아이콘을 길게 눌러 '새 메모'·'음성 메모' 바로가기를 홈 화면에 고정. 다른 앱의 공유 메뉴에서 Simple Memo 선택 시 내용이 입력창에 들어옵니다.</div>
-<div class="row" style="justify-content:flex-start;margin:0 0 14px"><button class="btn" data-copy="${esc(base)}">주소 복사</button><button class="btn" data-copy="${esc(base)}?voice=1">음성 주소 복사</button></div></details>
+<b>안드로이드</b>: 설치한 앱 아이콘을 길게 눌러 '새 메모'·'음성 메모' 바로가기를 홈 화면에 고정. 다른 앱의 공유 메뉴에서 Simple Memo 선택 시 내용이 새 메모로 들어옵니다.</div>
+<div style="display:flex;gap:8px;margin:0 0 16px"><button class="btn" data-copy="${esc(base)}">주소 복사</button><button class="btn" data-copy="${esc(base)}?voice=1">음성 주소 복사</button></div></details>
+<details class="sec"><summary>앱 정보 · 업데이트</summary>
+<div class="f"><span>현재 버전</span><span class="ver">v${APP_VERSION}</span></div>
+${fChk('자동 업데이트', 'autoUpdate')}
+<div class="f"><span>수동 업데이트</span><span class="inl"><button class="btn" id="updCheck">${Upd.ready ? '지금 업데이트' : '업데이트 확인'}</button><span id="updRes" class="note" style="padding:0">${Upd.ready ? '새 버전이 준비되었습니다' : ''}</span></span></div>
+<div class="note">자동 업데이트를 켜 두면 새 버전을 받아 두었다가 메모를 쓰고 있지 않을 때 적용합니다. 끄면 메뉴에 '새 버전으로 업데이트'가 표시됩니다.</div>
+<ul class="clog">${CHANGELOG.map(([v, d, items]) => `<li><b>v${v}</b> · ${d}<br>${items.map(esc).join('<br>')}</li>`).join('')}</ul><div style="height:16px"></div></details>
 </div>`;
   el.classList.remove('hidden');
+  if (openSec) {
+    const d = [...el.querySelectorAll('details.sec')].find(x => x.querySelector('summary').textContent === openSec);
+    if (d) { d.open = true; requestAnimationFrame(() => d.scrollIntoView({ block: 'start' })); }
+  } else el.querySelector('details.sec').open = true;
 }
 function bindSettings() {
   const el = $('#settings');
@@ -941,46 +1233,63 @@ function bindSettings() {
       if (t.dataset.s === 'sync.repo' && v && !REPO_RE.test(v)) t.style.borderColor = 'var(--danger)'; else t.style.borderColor = '';
       saveSettings(); applySettings(); st.scrollBottom = true; render();
       const prev = el.querySelector('#tsPrev'); if (prev) prev.textContent = fmtTs(Date.now());
-      if (t.dataset.s === 'ai.provider') openSettingsKeep('AI 요약');
+      if (t.dataset.s === 'ai.provider') openSettingsKeep('AI 요약 (내 API 키)');
       return;
     }
-    const pr = t.closest('#pBody tr'); if (pr && t.dataset.pk) { S.presets[pr.dataset.i][t.dataset.pk] = t.dataset.pk === 'tag' ? t.value.replace(/[^\p{L}\p{N}_]/gu, '') : t.value; touchMeta(); saveSettings(); renderPresets(); onLocalChange(); return; }
+    const pr = t.closest('#pBody tr'); if (pr && t.dataset.pk) { S.presets[pr.dataset.i][t.dataset.pk] = t.dataset.pk === 'tag' ? t.value.replace(/[^\p{L}\p{N}_]/gu, '') : t.value; touchMeta(); saveSettings(); onLocalChange(); return; }
     const gr = t.closest('#gBody tr'); if (gr && t.dataset.gk) {
       const g = S.groups[gr.dataset.i];
       g[t.dataset.gk] = t.type === 'checkbox' ? t.checked : t.value.trim();
       if (t.dataset.gk === 'repo') t.style.borderColor = g.repo && !REPO_RE.test(g.repo) ? 'var(--danger)' : '';
-      touchMeta(); saveSettings(); renderGroupSel(); render();
+      touchMeta(); saveSettings(); render();
     }
   });
   el.addEventListener('click', async e => {
     const t = e.target.closest('button'); if (!t) return;
-    if (t.id === 'setClose') { el.classList.add('hidden'); el.innerHTML = ''; setupSync(); return; }
+    if (t.id === 'setClose') { el.classList.add('hidden'); el.innerHTML = ''; setupSync(); render(); maybeApplyUpdate(); return; }
     if (t.dataset.secSave) {
       const n = t.dataset.secSave, v = el.querySelector('#sec-' + n).value.trim();
       if (!v) return toast('키를 입력하세요');
-      await Secrets.set(n, v); toast('암호화해 저장했습니다'); return openSettingsKeep(n === 'github' ? '동기화 (GitHub)' : 'AI 요약');
+      await Secrets.set(n, v); toast('암호화해 저장했습니다'); return openSettingsKeep(n === 'github' ? '동기화 (GitHub)' : 'AI 요약 (내 API 키)');
     }
-    if (t.dataset.secDel) { await Secrets.del(t.dataset.secDel); toast('키를 삭제했습니다'); return openSettingsKeep(t.dataset.secDel === 'github' ? '동기화 (GitHub)' : 'AI 요약'); }
+    if (t.dataset.secDel) { await Secrets.del(t.dataset.secDel); toast('키를 삭제했습니다'); return openSettingsKeep(t.dataset.secDel === 'github' ? '동기화 (GitHub)' : 'AI 요약 (내 API 키)'); }
     if (t.id === 'aiTest') {
       const res = el.querySelector('#aiTestRes'); res.textContent = '확인 중…';
       try {
         const ids = await aiTest(S.ai.provider);
         el.querySelector('#modelList').innerHTML = ids.map(i => `<option value="${esc(i)}">`).join('');
         const ok = ids.includes(S.ai.model[S.ai.provider]);
-        res.innerHTML = `<span class="okmsg">연결 성공 · 사용 가능 모델 ${ids.length}개</span>${ok ? '' : `<br><span class="errmsg">현재 모델이 목록에 없습니다. 모델 칸을 눌러 선택하세요.</span>`}`;
+        res.innerHTML = `<span class="okmsg">연결 성공 · 사용 가능 모델 ${ids.length}개</span>${ok ? '' : '<br><span class="errmsg">현재 모델이 목록에 없습니다. 모델 칸을 눌러 선택하세요.</span>'}`;
       } catch (err) { res.innerHTML = `<span class="errmsg">${esc(err.message)}</span>`; }
       return;
     }
+    if (t.id === 'instBtn') return doInstall();
+    if (t.id === 'updCheck') {
+      const res = el.querySelector('#updRes');
+      if (Upd.ready) { res.textContent = '업데이트 중…'; return applyUpdate(); }
+      t.disabled = true; res.textContent = '확인 중…';
+      const r = await checkUpdate();
+      t.disabled = false;
+      res.textContent = { latest: '최신 버전입니다', ready: '새 버전을 받았습니다', offline: '확인 실패 (오프라인?)', unsupported: '이 환경에서는 지원하지 않습니다' }[r];
+      if (r === 'ready') t.textContent = '지금 업데이트';
+      return;
+    }
+    if (t.id === 'sChk') {
+      t.disabled = true;
+      try { el.querySelector('#remoteRes').innerHTML = (await checkRemote()).map(esc).join('<br>'); }
+      catch (err) { el.querySelector('#remoteRes').innerHTML = `<span class="errmsg">${esc(err.message)}</span>`; }
+      t.disabled = false; return;
+    }
     if (t.id === 'pAdd') { S.presets.push({ id: uid(), label: '새 항목', type: 'check', options: '', unit: '', tag: '' }); }
     else if (t.dataset.pdel) { S.presets.splice(+t.dataset.pdel, 1); }
-    else if (t.id === 'gAdd') { const id = 'g' + uid().replace(/-/g, '').slice(0, 12); S.groups.push({ id, name: '새 그룹', shared: true, repo: '' }); }
+    else if (t.id === 'gAdd') { const id = 'g' + uid().replace(/-/g, '').slice(0, 12); S.groups.push({ id, name: '새 메모방', shared: true, repo: '' }); }
     else if (t.dataset.gdel) {
       const g = S.groups[+t.dataset.gdel];
-      if (!await confirmSheet(`'${g.name}' 그룹을 목록에서 숨길까요? 메모 데이터는 지워지지 않으며 초대코드로 다시 추가할 수 있습니다.`, '숨기기')) return;
+      if (!await confirmSheet(`'${g.name}' 메모방을 목록에서 숨길까요? 메모 데이터는 지워지지 않으며 초대코드로 다시 추가할 수 있습니다.`, '숨기기')) return;
       S.groups.splice(+t.dataset.gdel, 1); if (S.currentGroup === g.id) S.currentGroup = 'me';
     } else if (t.dataset.ginv) {
       const g = S.groups[+t.dataset.ginv];
-      if (!REPO_RE.test(g.repo)) return toast('공유 그룹은 먼저 별도 저장소(owner/repo)를 입력하세요');
+      if (!REPO_RE.test(g.repo)) return toast('공유 메모방은 먼저 별도 저장소(owner/repo)를 입력하세요');
       const code = 'SM1.' + b64enc(JSON.stringify({ id: g.id, name: g.name, repo: g.repo }));
       try { await navigator.clipboard.writeText(code); toast('초대코드를 복사했습니다'); } catch { sheet('초대코드', `<textarea style="width:100%" rows="4" readonly>${esc(code)}</textarea><div class="row"><button class="btn" data-x>닫기</button></div>`); }
       return;
@@ -989,10 +1298,10 @@ function bindSettings() {
         const j = JSON.parse(b64dec(el.querySelector('#gCode').value.trim().replace(/^SM1\./, '')));
         const [g] = validGroups([{ ...j, shared: true }]).filter(x => x.id === j.id);
         if (!g || !g.repo) throw 0;
-        if (S.groups.some(x => x.id === g.id)) return toast('이미 참여한 그룹입니다');
-        S.groups.push(g); toast(`'${g.name}' 그룹에 참여했습니다`);
+        if (S.groups.some(x => x.id === g.id)) return toast('이미 참여한 메모방입니다');
+        S.groups.push(g); toast(`'${g.name}' 메모방에 참여했습니다`);
       } catch { return toast('초대코드가 올바르지 않습니다'); }
-    } else if (t.id === 'sNow') { await syncNow('manual'); return openSettingsKeep('동기화 (GitHub)'); }
+    } else if (t.id === 'sNow') { await flushEdit(); await syncNow('manual'); return openSettingsKeep('동기화 (GitHub)'); }
     else if (t.id === 'exJson') return exportJSON();
     else if (t.id === 'exMd') return exportMD();
     else if (t.id === 'exSn') return exportSimplenote();
@@ -1000,86 +1309,96 @@ function bindSettings() {
     else if (t.dataset.copy) { try { await navigator.clipboard.writeText(t.dataset.copy); toast('복사했습니다'); } catch { toast(t.dataset.copy); } return; }
     else return;
     touchMeta(); await saveSettings(); applySettings(); render(); onLocalChange();
-    openSettingsKeep(t.id === 'pAdd' || t.dataset.pdel ? '프리셋 퀵버튼' : '메모 그룹 · 공유');
+    openSettingsKeep(t.id === 'pAdd' || t.dataset.pdel ? '퀵슬롯' : '메모방 · 공유');
   });
   el.addEventListener('change', e => { if (e.target.id === 'imFile' && e.target.files.length) importFiles([...e.target.files]); });
 }
-function openSettingsKeep(secTitle) { // 다시 그려도 보던 섹션 유지
+function openSettingsKeep(secTitle) { // 다시 그려도 보던 섹션·스크롤 유지
   const scroll = $('#settings').scrollTop; openSettings(); $('#settings').scrollTop = scroll;
   $('#settings').querySelectorAll('details.sec').forEach(d => { d.open = d.querySelector('summary').textContent === secTitle; });
 }
-function setupSync() {
-  clearInterval(st.schedTimer);
-  if (S.sync.enabled && S.sync.mode === 'schedule') st.schedTimer = setInterval(checkSchedule, 30000);
-  updateSyncDot();
-}
 
-/* ---------- 탭·이벤트 바인딩 ---------- */
-function setTab(t) {
+/* ---------- 탭·검색·이벤트 바인딩 ---------- */
+async function setTab(t) {
+  if (t === 'cal') await finishMemo();
   st.tab = t;
-  $('#tabMemo').classList.toggle('on', t === 'memo'); $('#tabCal').classList.toggle('on', t === 'cal');
   $('#listPane').classList.toggle('hidden', t !== 'memo'); $('#calView').classList.toggle('hidden', t !== 'cal');
   $('#app').classList.toggle('cal', t === 'cal');
   if (t === 'memo') st.scrollBottom = true;
   render();
 }
-function setQuery(q) {
-  st.q = st.q.trim() === q ? '' : q; $('#q').value = st.q;
-  $('#filterBar').classList.remove('hidden'); if (st.tab !== 'memo') setTab('memo'); else render();
+function openSearch(q = '') {
+  if (st.tab !== 'memo') setTab('memo');
+  st.searching = true; st.q = q; $('#q').value = q; render(); $('#q').focus();
+}
+function closeSearch() { st.searching = false; st.q = ''; $('#q').value = ''; st.scrollBottom = true; render(); }
+async function openFromSearch(id) {
+  const m = memos.find(x => x.id === id); if (!m) return;
+  closeSearch();
+  if (m.groupId !== S.currentGroup) await switchGroup(m.groupId);
+  openMemo(id);
 }
 function bindMemoEvents(box) {
   let timer, sx, sy, longFired = false;
   box.addEventListener('pointerdown', e => {
-    const el = e.target.closest('.memo'); if (!el || e.button > 0) return;
+    const el = e.target.closest('.memo'); if (!el || e.button > 0 || st.searching) return;
     longFired = false; sx = e.clientX; sy = e.clientY;
-    timer = setTimeout(() => { longFired = true; if (!st.selecting) st.selecting = true; toggleSel(el.dataset.id); navigator.vibrate?.(15); }, 480);
+    timer = setTimeout(async () => { longFired = true; if (!st.selecting) await setSelecting(true); toggleSel(el.dataset.id); navigator.vibrate?.(15); }, 480);
   });
   const cancel = e => { if (e.type === 'pointermove' && Math.hypot(e.clientX - sx, e.clientY - sy) < 8) return; clearTimeout(timer); };
   ['pointermove', 'pointerup', 'pointercancel', 'pointerleave'].forEach(ev => box.addEventListener(ev, cancel));
   box.addEventListener('contextmenu', e => { if (e.target.closest('.memo') && coarse.matches) e.preventDefault(); });
   box.addEventListener('click', async e => {
     if (longFired) { longFired = false; return; }
+    const chip = e.target.closest('.tagcloud [data-tag]'); if (chip) { openSearch('#' + chip.dataset.tag); return; }
     const el = e.target.closest('.memo'); if (!el) return;
     const id = el.dataset.id, tag = e.target.closest('.tagc');
     if (st.selecting) { toggleSel(id); return; }
-    if (tag) { setQuery('#' + tag.dataset.tag); return; }
+    if (tag) { openSearch('#' + tag.dataset.tag); return; }
+    if (st.searching) { openFromSearch(id); return; }
     const img = e.target.closest('.thumbs img'); if (img) { viewImage(img.src); return; }
     const chk = e.target.closest('.full .chk');
     if (chk) {
       const m = memos.find(x => x.id === id), idx = [...el.querySelectorAll('.full .chk')].indexOf(chk);
       const t = document.createElement('template'); t.innerHTML = m.body; t.content.querySelectorAll('.chk')[idx]?.classList.toggle('on');
-      m.body = sanitize(t.innerHTML); await upsert(m); render(); return;
+      m.body = sanitize(t.innerHTML); await upsert(m);
+      if (st.editingId === id) editor.innerHTML = m.body;
+      render(); return;
     }
     openMemo(id);
   });
 }
 function bind() {
   bindMemoEvents($('#memoList')); bindMemoEvents($('#calDay')); bindSettings();
-  $('#tabMemo').onclick = () => setTab('memo'); $('#tabCal').onclick = () => setTab('cal');
-  $('#btnFilter').onclick = () => { $('#filterBar').classList.toggle('hidden'); $('#btnFilter').classList.toggle('on'); render(); if (!$('#filterBar').classList.contains('hidden')) $('#q').focus(); };
-  $('#btnView').onclick = () => { S.layout = S.layout === 'card' ? 'list' : 'card'; saveSettings(); applySettings(); st.scrollBottom = true; render(); };
-  $('#btnSelect').onclick = () => setSelecting(!st.selecting);
-  $('#btnSync').onclick = openSyncSheet;
-  $('#btnSettings').onclick = openSettings;
-  $('#groupSel').onchange = async e => { if (st.dirty && st.editingId) await persistEditing(); resetComposer(); S.currentGroup = e.target.value; st.sel.clear(); saveSettings(); applySettings(); st.scrollBottom = true; render(); };
-  $('#q').oninput = e => { st.q = e.target.value; render(); };
-  $('#sortSel').onchange = e => { S.sort = e.target.value; saveSettings(); st.scrollBottom = true; render(); };
-  $('#sortDir').onclick = () => { S.sortDir = S.sortDir === 'asc' ? 'desc' : 'asc'; saveSettings(); applySettings(); st.scrollBottom = true; render(); };
-  $('#dFrom').onchange = e => { st.from = e.target.value; render(); };
-  $('#dTo').onchange = e => { st.to = e.target.value; render(); };
-  $('#clearFilter').onclick = () => { st.q = st.from = st.to = ''; $('#q').value = $('#dFrom').value = $('#dTo').value = ''; st.scrollBottom = true; render(); };
-  $('#tagChips').onclick = e => { const b = e.target.closest('[data-tag]'); if (b) setQuery('#' + b.dataset.tag); };
-  $('#actCancel').onclick = () => { if (st.selecting) setSelecting(false); else $('#clearFilter').click(); };
+  const keep = b => b.addEventListener('pointerdown', e => e.preventDefault()); // 누를 때 입력창 포커스(모바일 키보드) 유지
+  ['#btnPlus', '#btnPhoto', '#btnMic'].forEach(s => keep($(s)));
+  $('#btnMenu').onclick = openMainMenu;
+  $('#groupBtn').onclick = openGroupMenu;
+  $('#btnSearch').onclick = () => openSearch('');
+  $('#searchBack').onclick = closeSearch;
+  $('#q').oninput = e => { st.q = e.target.value; renderList(); };
+  $('#q').onkeydown = e => { if (e.key === 'Escape') closeSearch(); };
+  $('#selCancel').onclick = () => setSelecting(false);
   $('#actMerge').onclick = openMerge;
   $('#actAI').onclick = openAI;
   $('#actDel').onclick = async () => { if (st.sel.size && await deleteMemos([...st.sel])) setSelecting(false); };
-  $('#actShare').onclick = () => { const arr = [...st.sel].map(id => memos.find(m => m.id === id)).filter(Boolean).sort((a, b) => a.createdAt - b.createdAt); if (arr.length) shareText(arr.map(memoPlain).join('\n\n')); };
+  $('#actShare').onclick = () => { const arr = selectedMemos(); if (arr.length) shareText(arr.map(memoPlain).join('\n\n')); };
   $('#calPrev').onclick = () => { st.calMonth = new Date(st.calMonth.getFullYear(), st.calMonth.getMonth() - 1, 1); renderCal(); };
   $('#calNext').onclick = () => { st.calMonth = new Date(st.calMonth.getFullYear(), st.calMonth.getMonth() + 1, 1); renderCal(); };
   $('#calGrid').onclick = e => { const d = e.target.closest('.day'); if (!d) return; st.calDay = d.dataset.k; const [y, m] = d.dataset.k.split('-').map(Number); st.calMonth = new Date(y, m - 1, 1); renderCal(); };
   // 작성기
   editor.addEventListener('input', onEditorInput);
-  editor.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveComposer(); } });
+  editor.addEventListener('keydown', e => {
+    if ((e.key === 'Enter' && (e.ctrlKey || e.metaKey)) || e.key === 'Escape') { e.preventDefault(); finishMemo({ focus: true }); }
+  });
+  editor.addEventListener('blur', () => { // 모바일: 키보드를 내리거나 목록을 누르면 작성 완료
+    if (isDesk()) return;
+    setTimeout(() => {
+      if (st.expanded || st.opening || rec || document.hidden || !document.hasFocus()) return;
+      if (document.activeElement === editor || $('#modalRoot').children.length || (st.keep && Date.now() - st.keep < 30000)) return;
+      if (st.editingId || st.dirty || st.images.length) finishMemo();
+    }, 200);
+  });
   editor.addEventListener('paste', e => {
     const files = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/'));
     e.preventDefault(); // 서식·스크립트 붙여넣기 차단 → 일반 텍스트만
@@ -1088,30 +1407,37 @@ function bind() {
   });
   editor.addEventListener('dragover', e => e.preventDefault());
   editor.addEventListener('drop', e => { const f = [...e.dataTransfer.files].filter(x => x.type.startsWith('image/')); if (f.length) { e.preventDefault(); addImages(f); } });
-  $('#btnSend').onclick = saveComposer;
-  $('#btnSend').addEventListener('pointerdown', e => e.preventDefault()); // 모바일 키보드 유지
+  $('#btnPlus').onclick = openPlusMenu;
   $('#btnMic').onclick = toggleMic;
-  $('#btnPhoto').onclick = () => $('#fileImg').click();
-  $('#fileImg').onchange = e => { addImages([...e.target.files]); e.target.value = ''; };
-  $('#btnChk').onclick = () => { editor.focus(); document.execCommand('insertHTML', false, '<div class="chk"><br></div>'); onEditorInput(); };
-  $('#btnExpand').onclick = () => { const c = $('#composer'); if (c.classList.contains('expanded') && st.editingId) { saveComposer(); return; } c.classList.toggle('expanded'); editor.focus(); };
-  $('#btnNew').onclick = async () => { if (st.dirty && st.editingId) await persistEditing(); resetComposer(); render(); editor.focus(); };
-  $('#btnDelOne').onclick = async () => { if (await deleteMemos([st.editingId])) { resetComposer(); render(); } };
-  $('#btnShareOne').onclick = () => { const m = memos.find(x => x.id === st.editingId); if (m) shareText(memoPlain(m)); };
+  $('#btnPhoto').onclick = () => { st.keep = Date.now(); $('#fileImg').click(); };
+  $('#fileImg').onchange = e => { st.keep = 0; addImages([...e.target.files]); e.target.value = ''; };
+  $('#btnDone').onclick = () => finishMemo();
+  $('#btnHist').onclick = openHistory;
+  $('#btnDelOne').onclick = async () => { const id = st.editingId; if (id && await deleteMemos([id])) { resetComposer(); render(); } };
+  $('#btnShareOne').onclick = async () => { await flushEdit(); const m = memos.find(x => x.id === st.editingId); if (m) shareText(memoPlain(m)); };
+  $('#evDate').onchange = () => { st.dirty = true; flushEdit(); };
   $('#attachBox').onclick = e => {
     const x = e.target.closest('.x'), o = e.target.closest('.ocr');
-    if (x) { st.images.splice(+x.dataset.i, 1); st.dirty = true; renderAttach(); }
+    if (x) { st.images.splice(+x.dataset.i, 1); st.dirty = true; renderAttach(); flushEdit(); }
     else if (o) runOCR(+o.dataset.i, o);
     else if (e.target.tagName === 'IMG') viewImage(e.target.src);
   };
-  $('#presetBar').onclick = e => { const b = e.target.closest('[data-p]'); if (b) handlePreset(S.presets.find(p => p.id === b.dataset.p)); };
-  // 동기화 트리거
-  addEventListener('online', () => { if (S.sync.enabled && S.sync.mode !== 'manual' && pendingList().length) syncNow(); });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') { if (st.dirty && st.editingId) persistEditing(); if (S.sync.enabled && S.sync.mode === 'open' && pendingList().length) syncNow(); }
-    else { if (S.sync.enabled && S.sync.mode === 'open') syncNow(); checkSchedule(); }
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closePop(); });
+  matchMedia('(min-width:900px)').addEventListener('change', () => { setExpanded(false); $('#app').classList.remove('focus'); render(); });
+  // 저장·동기화·업데이트 트리거
+  addEventListener('online', () => { if (S.sync.enabled && S.sync.mode !== 'manual') syncNow(); });
+  addEventListener('pagehide', () => { flushEdit(); });
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'hidden') {
+      await flushEdit();
+      if (S.sync.enabled && S.sync.mode !== 'manual' && S.sync.mode !== 'schedule' && pendingList().length) syncNow();
+      maybeApplyUpdate();
+    } else {
+      if (S.sync.enabled && (S.sync.mode === 'open' || S.sync.mode === 'onchange')) syncNow();
+      checkSchedule(); Upd.reg?.update().catch(() => {});
+    }
   });
-  // iOS 키보드가 올라올 때 화면 높이 맞춤
+  // 모바일 키보드가 올라올 때 화면 높이 맞춤(헤더가 노치 아래로 밀려 올라가지 않게)
   const vv = window.visualViewport;
   if (vv) vv.addEventListener('resize', () => { document.documentElement.style.setProperty('--app-h', vv.height + 'px'); scrollTo(0, 0); });
 }
@@ -1123,6 +1449,7 @@ function selfTest() {
   eq('sanitize: 허용 태그·클래스 유지', sanitize('<mark style="x" onclick="y">h</mark><span class="big evil">B</span>'), '<mark>h</mark><span class="big">B</span>');
   eq('sanitize: 미허용 태그 풀기', sanitize('<font color=red><b>x</b></font><a href="javascript:1">y</a>'), '<b>x</b>y');
   eq('textOf 줄바꿈', textOf('<h3>제목</h3><div>본문1</div>본문2<br>끝'), '제목\n본문1\n본문2\n끝');
+  eq('textOf 첫 줄 제목 분리', textOf('제목<div>본문</div><div><br></div><div>끝</div>'), '제목\n본문\n\n끝');
   eq('tagsOf', tagsOf('오늘 #복약 완료 #수분_섭취 #복약'), ['복약', '수분_섭취']);
   const sv = S.ts, sh = S.hour12, t0 = new Date(2026, 0, 5, 13, 7).getTime();
   S.ts = { y: true, m: true, d: true, h: true, min: true }; S.hour12 = false; eq('fmtTs 24h', fmtTs(t0), '2026.01.05 13:07');
@@ -1141,6 +1468,11 @@ function selfTest() {
   const ig = ingest({ id: 'z', groupId: 'me', body: '<img src=x onerror=1>hi #t', createdAt: 1, updatedAt: 2, images: ['javascript:1', 'data:image/png;base64,AAAA'] });
   eq('ingest 정화', [ig.body, ig.images, ig.tags], ['hi #t', ['data:image/png;base64,AAAA'], ['t']]);
   eq('b64 UTF-8 왕복', b64dec(b64enc('한글✓')), '한글✓');
+  const qm = { id: '_qt', body: '병원 방문<div>혈압 정상 #복약</div>', tags: ['복약'] };
+  eq('검색: 단어+태그', matchQuery(qm, parseQuery('혈압  #복약')), true);
+  eq('검색: 없는 태그', matchQuery(qm, parseQuery('#식사')), false);
+  eq('이력: 같은 내용 중복 안 함', pushRev([{ body: 'a' }], { body: 'a' }).length, 1);
+  eq('이력: 최대 개수 유지', pushRev([{ body: 'a' }, { body: 'b' }], { body: 'c' }, 2).map(r => r.body), ['b', 'c']);
   console.log('[selftest] OK', ok.length, 'FAIL', fail.length, fail);
   return { ok: ok.length, fail };
 }
@@ -1148,6 +1480,8 @@ function selfTest() {
 /* ---------- 시작 ---------- */
 (async function init() {
   S = deepMerge(structuredClone(DEF), (await DB.get('settings')) || {});
+  if (S.startGroup !== 'last' && S.groups.some(g => g.id === S.startGroup)) S.currentGroup = S.startGroup;
+  if (!S.groups.some(g => g.id === S.currentGroup)) S.currentGroup = 'me';
   SS = (await DB.get('syncState')) || {};
   memos = (await DB.all()) || [];
   applySettings(); bind();
@@ -1156,12 +1490,13 @@ function selfTest() {
   const add = prm.get('add');
   if (add && add.trim()) { await upsert(newMemo(textToHtml(add.trim())), false); toast('메모를 저장했습니다'); }
   const shared = [prm.get('title'), prm.get('text'), prm.get('url')].filter(Boolean).join('\n');
-  const draft = localStorage.getItem('sm.draft');
-  if (shared) editor.innerHTML = textToHtml(shared); else if (draft) editor.innerHTML = sanitize(draft);
+  const draft = localStorage.getItem('sm.draft'); // v1 임시저장 → 메모로 옮김
+  if (shared || draft) { editor.innerHTML = shared ? textToHtml(shared) : sanitize(draft); st.dirty = true; await flushEdit(); localStorage.removeItem('sm.draft'); }
   if (prm.toString() && !prm.has('selftest')) history.replaceState(null, '', location.pathname);
   render(); setupSync();
   editor.focus({ preventScroll: true });
+  if (!S.onboarded && !prm.has('selftest')) { if (memos.length) { S.onboarded = true; saveSettings(); } else openOnboarding(); } // 기존 사용자는 건너뜀
   if (prm.get('voice') === '1' || S.startMode === 'voice') toggleMic();
   if (S.sync.enabled && (S.sync.mode === 'open' || S.sync.mode === 'onchange')) syncNow(); else checkSchedule();
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+  initSW();
 })();
