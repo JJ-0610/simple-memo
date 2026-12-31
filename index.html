@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net blob:; worker-src 'self' blob: https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.github.com https://generativelanguage.googleapis.com https://api.anthropic.com https://cdn.jsdelivr.net https://tessdata.projectnaptha.com data: blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net blob:; worker-src 'self' blob: https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data: blob:; img-src 'self' data: blob:; connect-src 'self' https://api.github.com https://generativelanguage.googleapis.com https://api.anthropic.com https://cdn.jsdelivr.net https://tessdata.projectnaptha.com data: blob:">
 <title>Simple Memo</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/favicon-32.png" sizes="32x32">
@@ -57,7 +57,7 @@ header{flex:none;background:#fff;border-bottom:1px solid var(--line);padding-top
 
 /* main */
 main{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
-#pinBox{flex:none;max-height:calc(2 * var(--row-h) + 2px);overflow-y:auto;border-bottom:1px solid var(--c);overscroll-behavior:contain}
+#pinBox{flex:none;max-height:calc(3 * var(--row-h) + 2px);overflow-y:auto;border-bottom:1px solid var(--c);overscroll-behavior:contain}
 #listPane{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
 #memoList{display:flex;flex-direction:column;justify-content:flex-end;min-height:100%}
 .empty{color:var(--sub);text-align:center;padding:48px 16px;font-size:14px;line-height:1.6}
@@ -67,19 +67,27 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
 .trashbar{display:flex;align-items:center;gap:8px;padding:8px 16px;font-size:13px;color:var(--sub);border-bottom:1px solid var(--line)}
 
 /* 메모 목록 행 — 좌우 여백 없이 꽉 차는 리스트, 모든 행 같은 높이 */
-:root{--row-pv:calc(var(--f-size) - 3px); --row-h:calc(24px + var(--f-tsize) * 1.4 + var(--row-pv) * 2.9)}
+/* 행 높이 = 위아래 여백(--row-pad, 설정 '행 크기') + 제목 + 내용 줄 수(--row-lines, 설정 '행 내용') */
+:root{--row-pad:8px;--row-lines:1;--row-gap:2px;--row-pv:calc(var(--f-size) - 3px); --row-h:calc(var(--row-pad) * 2 + 1px + var(--f-tsize) * 1.4 + var(--row-gap) + var(--row-pv) * 1.45 * var(--row-lines))}
 .memo{position:relative;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:pointer}
-.mrow{flex:none;height:var(--row-h);padding:12px 16px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:2px;overflow:hidden;background:#fff}
+.mrow{flex:none;height:var(--row-h);padding:var(--row-pad) 16px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;justify-content:center;gap:var(--row-gap);overflow:hidden;background:#fff}
+html.rl0 .mrow .pv{display:none}
+.mrow .ttl,.mrow .pv{font-family:var(--f-font)}
 .mrow:hover{background:#fafafa}
 .mrow .r1{display:flex;align-items:baseline;gap:8px;min-width:0}
 .mrow .ttl{flex:1;min-width:0;font-size:calc(var(--f-tsize) - 1px);line-height:1.4;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mrow .rt{flex:none;max-width:40%;font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
-.mrow .pv{font-size:var(--row-pv);line-height:1.45;color:var(--sub);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.mrow .pv{font-size:var(--row-pv);line-height:1.45;color:var(--sub);display:-webkit-box;-webkit-line-clamp:var(--row-lines);-webkit-box-orient:vertical;overflow:hidden}
 .mrow .pin,.post .pin{width:14px;height:14px;color:var(--c);vertical-align:-1px;margin-right:4px}
 .mrow.cur .ttl{color:var(--c)}
 .mrow.sel{background:var(--c-tint)}
 .selecting .mrow{padding-left:48px}
-.chk-box{position:absolute;left:16px;top:14px;width:20px;height:20px;accent-color:var(--c);pointer-events:none}
+.mrow.hasgrip{padding-left:36px}
+.grip{position:absolute;left:0;top:0;bottom:0;width:32px;display:grid;place-items:center;color:#999597;cursor:grab;touch-action:none}
+.grip .i{width:16px;height:16px}
+.mrow.dragging{position:relative;z-index:2;background:var(--c-tint);transition:none}
+#splitter{display:none}
+.chk-box{position:absolute;left:16px;top:calc(var(--row-pad) + 2px);width:20px;height:20px;accent-color:var(--c);pointer-events:none}
 .ev{color:var(--c)}
 
 /* 포스트 모드 — 한 화면에 가로×세로 개수만큼 */
@@ -147,10 +155,13 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
   #composer .crow{border:1px solid var(--line);border-radius:8px;padding:2px;gap:0;background:#fff}
   #composer .crow:focus-within{border-color:var(--c)}
   #composer #editor{border:0;border-radius:0;padding:8px 4px;max-height:calc(25vh - 20px)}
-  #composer .cbtn{width:38px}
+  #composer .cbtn{width:36px}
   /* 전체화면 작성(+ 메뉴에서 선택) */
-  #composer.expanded{position:fixed;inset:0;z-index:30;display:flex;flex-direction:column;padding-top:calc(8px + var(--safe-t))}
-  #composer.expanded .crow{flex:1;min-height:0;display:grid;grid-template-columns:auto 1fr auto auto;grid-template-rows:minmax(0,1fr) auto}
+  #btnList{color:var(--c)}
+  /* 전체화면 작성: 앱 시작 입력 화면 · 목록에서 연 메모. 높이는 키보드 위까지(--app-h) */
+  #composer.expanded{position:fixed;top:0;left:0;right:0;height:var(--app-h,100dvh);z-index:30;display:flex;flex-direction:column;padding-top:calc(8px + var(--safe-t))}
+  #composer.expanded .crow{flex:1;min-height:0;display:grid;grid-template-columns:auto 1fr auto auto auto;grid-template-rows:minmax(0,1fr) auto}
+  #composer.expanded #btnList{grid-column:5;grid-row:2}
   #composer.expanded #editor{grid-column:1/-1;grid-row:1;max-height:none;height:100%;padding:8px 12px}
   #composer.expanded #btnPlus{grid-column:1;grid-row:2}
   #composer.expanded #btnPhoto{grid-column:3;grid-row:2}
@@ -169,7 +180,8 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
 .calgrid .day.today{border-color:var(--c);color:var(--c);font-weight:600}
 .calgrid .day.on{background:var(--c-tint);border-color:var(--c)}
 .calgrid .n{font-size:10px;color:var(--c);font-weight:600;line-height:1.3}
-.calgrid .evdot{position:absolute;top:4px;right:4px;width:5px;height:5px;border-radius:50%;background:var(--c)}
+.calgrid .mdot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--c)}
+.calgrid .evdot{position:absolute;top:4px;left:4px;width:7px;height:7px;border-radius:50%;border:1.5px solid var(--c);box-sizing:border-box}
 #calDay{max-width:760px;margin:8px auto 0;display:flex;flex-direction:column;border-top:1px solid var(--line)}
 
 /* 선택 서식 툴바 */
@@ -274,13 +286,17 @@ details.sec>summary+.field{border-top:0}
 .clog{margin:0;padding-left:16px;font-size:13px;color:var(--sub);line-height:1.6}
 .clog b{color:var(--text);font-weight:600}
 
+.ufrow{display:flex;align-items:center;gap:8px;padding:8px 0 0;font-size:14px}
 #toast{position:fixed;left:50%;bottom:calc(96px + var(--safe-b));transform:translateX(-50%);background:var(--text);color:#fff;padding:8px 16px;border-radius:8px;font-size:14px;z-index:70;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100vw - 32px)}
 #toast.show{opacity:1}
 
 /* PC: 왼쪽 1/5 목록(포스트 모드는 1/2), 오른쪽 바로 쓰는 입력창 */
 @media (min-width:900px){
-  .app{display:grid;grid-template-columns:minmax(300px,20%) 1fr;grid-template-rows:auto minmax(0,1fr)}
-  .app.postmode{grid-template-columns:minmax(360px,50%) 1fr}
+  .app{display:grid;grid-template-columns:var(--list-w,20%) 1fr;grid-template-rows:auto minmax(0,1fr)}
+  #splitter{display:block;position:absolute;top:0;bottom:0;right:-4px;width:8px;cursor:col-resize;z-index:5;touch-action:none}
+  #splitter:hover,.app.resizing #splitter{background:var(--c-tint)}
+  .app.resizing{user-select:none;cursor:col-resize}
+  .app.cal #splitter,.app.trash #splitter,.app.focus #splitter{display:none}
   header{grid-column:1/-1;grid-row:1}
   .hbar{padding:0 16px}
   .gsel{flex:0 1 480px;margin:0 auto}
@@ -339,7 +355,8 @@ details.sec>summary+.field{border-top:0}
   <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 17v5M9 10.8V4h6v6.8l3 3.2v2H6v-2z"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/></symbol>
   <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol>
-  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></symbol>
+  <symbol id="i-grid"viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
 </svg>
 
 <div class="app" id="app">
@@ -373,6 +390,7 @@ details.sec>summary+.field{border-top:0}
       <div class="calgrid" id="calGrid"></div>
       <div id="calDay"></div>
     </div>
+    <div id="splitter" role="separator" aria-orientation="vertical" aria-label="목록 폭 조절" title="끌어서 목록 폭 조절 · 두 번 클릭 = 기본"></div>
   </main>
 
   <section id="composer" class="w-wide">
@@ -391,6 +409,7 @@ details.sec>summary+.field{border-top:0}
       <div id="editor" class="content" contenteditable="true" role="textbox" aria-multiline="true" aria-label="메모 입력" data-ph="메모 입력 · 첫 줄은 제목"></div>
       <button class="cbtn" id="btnPhoto" title="사진 · 글자 인식(OCR)" aria-label="사진 첨부"><svg class="i"><use href="#i-camera"/></svg></button>
       <button class="cbtn" id="btnMic" title="음성 메모" aria-label="음성 메모"><svg class="i"><use href="#i-mic"/></svg></button>
+      <button class="cbtn mob-only" id="btnList" title="완료 · 목록 보기" aria-label="완료하고 목록 보기"><svg class="i"><use href="#i-check"/></svg></button>
     </div>
     <input type="file" id="fileImg" accept="image/*" multiple hidden>
   </section>

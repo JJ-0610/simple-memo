@@ -8,13 +8,8 @@ addEventListener('appinstalled', () => { Install.prompt = null; toast('앱으로
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
-/* ---------- 앱 버전 (배포 시 sw.js VERSION도 같은 값으로) ---------- */
-const APP_VERSION = '2.1.0';
-const CHANGELOG = [
-  ['2.1.0', '2026-12-31', ['새 아이콘', '목록: 꽉 찬 한 줄 목록(제목·시간 / 내용 두 줄), 모든 메모 같은 높이, 날짜 구분', '포스트 모드: 한 화면에 1×2~3×3장, 눌러 선택해 병합', '카테고리(여러 개 지정), 상단 고정, 휴지통(30일 후 자동 삭제)', '모바일 입력 박스: 버튼을 박스 안으로, 최대 화면 25%, 쓰는 중에도 위 목록 보기', '달력 칸 크기 고정·높이 축소', '제목·본문 글자 크기 따로 설정, 설정 화면 정리', '동기화: 입력 멈춘 뒤 5초·앱 열기/닫기·백그라운드·다시 보기·1분마다 자동']],
-  ['2.0.0', '2026-12-30', ['흰 배경·단색(#004806) 디자인으로 전면 개편, PC 목록 1/5', '입력하면 바로 메모 생성·자동 저장, 작성 중 주기 동기화', '상단 메뉴·검색·메모방 드롭다운, + 메뉴로 기능 정리', '전체 메모 검색, 메모별 수정 이력·되돌리기', '자동/수동 앱 업데이트, 웹앱 설치 버튼', '첫 실행 안내(이 기기에만 저장 / GitHub 동기화 / 초대코드 참여)']],
-  ['1.0.0', '2026-12-11', ['첫 버전']],
-];
+/* ---------- 앱 버전 (배포 시 sw.js VERSION도 같은 값으로, 변경 내역은 CHANGELOG.md) ---------- */
+const APP_VERSION = '2.2.0';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -105,14 +100,75 @@ const Revs = {
 };
 
 /* ---------- 설정 ---------- */
-const FONTS = {
-  base: '"Inter","Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif',
-  system: "-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR',system-ui,sans-serif",
-  serif: "'AppleMyungjo','Nanum Myeongjo','Batang','Noto Serif KR',serif",
-  mono: "ui-monospace,'D2Coding','SF Mono',Consolas,monospace",
-};
+/* 글꼴: 기본 + 무료 글꼴 3종(Google Fonts, OFL) + 내 글꼴(u:파일이름) — Simple Viewer와 같은 구성 */
+const BASE_FONT = '"Inter","Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif';
+const GFONTS = [
+  { id: 'NotoSerifKR', name: '본명조', g: 'Noto+Serif+KR', w: '400;700', stack: '"Noto Serif KR","AppleMyungjo",serif' },
+  { id: 'NanumMyeongjo', name: '나눔명조', g: 'Nanum+Myeongjo', w: '400;700', stack: '"Nanum Myeongjo",serif' },
+  { id: 'NanumGothic', name: '나눔고딕', g: 'Nanum+Gothic', w: '400;700', stack: '"Nanum Gothic",sans-serif' },
+];
+const UF_RE = /^[^\\/:*?"<>|]{1,80}\.(ttf|otf|woff2?)$/i, UF_MAX = 20 * 1024 * 1024, UF_DIR = 'simplememo/fonts';
+const ufFamily = name => 'UF-' + [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(36);
+const ufLabel = name => name.replace(/\.(ttf|otf|woff2?)$/i, '');
+const fontOK = id => id === 'base' || GFONTS.some(f => f.id === id) || (String(id).startsWith('u:') && S.userFonts.some(f => f.name === id.slice(2)));
+function fontStack(id) {
+  if (String(id).startsWith('u:')) return `"${ufFamily(id.slice(2))}",${BASE_FONT}`;
+  return (GFONTS.find(f => f.id === id)?.stack ? GFONTS.find(f => f.id === id).stack + ',' : '') + BASE_FONT;
+}
+function validFonts(arr) {
+  const seen = new Set();
+  return (Array.isArray(arr) ? arr : []).filter(f => f && typeof f.name === 'string' && UF_RE.test(f.name) && !seen.has(f.name) && seen.add(f.name))
+    .slice(0, 20).map(f => ({ name: f.name, size: posNum(f.size) }));
+}
+const loadedUF = {};
+async function loadUserFont(name) { // 이 기기(IndexedDB) → 없으면 동기화 저장소에서 받아 보관
+  if (loadedUF[name]) return;
+  let buf = await DB.get('font:' + name);
+  if (!buf && S.sync.enabled && REPO_RE.test(S.sync.repo)) {
+    const r = await gh('GET', contentsUrl(S.sync.repo, `${UF_DIR}/${encodeURIComponent(name)}`) + `?ref=${encodeURIComponent(S.sync.branch || 'main')}`);
+    if (r?.json?.sha) { buf = b64ToBytes((await gh('GET', `/repos/${S.sync.repo}/git/blobs/${r.json.sha}`)).json.content).buffer; await DB.set('font:' + name, buf); }
+  }
+  if (!buf) throw new Error('글꼴 파일 없음');
+  const ff = new FontFace(ufFamily(name), buf); await ff.load(); document.fonts.add(ff); loadedUF[name] = true;
+}
+async function ensureFont(id) {
+  if (String(id).startsWith('u:')) { try { await loadUserFont(id.slice(2)); } catch { toast('내 글꼴을 불러오지 못했습니다. 기본 글꼴로 표시합니다.'); } return; }
+  const f = GFONTS.find(x => x.id === id); if (!f || document.getElementById('font-' + f.id)) return;
+  const l = document.createElement('link'); l.rel = 'stylesheet'; l.id = 'font-' + f.id;
+  l.href = `https://fonts.googleapis.com/css2?family=${f.g}:wght@${f.w}&display=swap`; document.head.append(l);
+}
+async function addUserFont(file) {
+  if (!UF_RE.test(file.name.replace(/[\\/:*?"<>|]/g, '_'))) return toast('TTF·OTF·WOFF·WOFF2 글꼴만 추가할 수 있습니다');
+  if (file.size > UF_MAX) return toast('20MB 이하 글꼴만 추가할 수 있습니다');
+  const name = file.name.replace(/[\\/:*?"<>|]/g, '_'), buf = await file.arrayBuffer();
+  try { const t = new FontFace('UFcheck', buf.slice(0)); await t.load(); } catch { return toast('글꼴 파일을 읽을 수 없습니다'); }
+  await DB.set('font:' + name, buf); delete loadedUF[name];
+  S.userFonts = [...S.userFonts.filter(f => f.name !== name), { name, size: file.size }]; S.fmt.font = 'u:' + name;
+  touchMeta(); await saveSettings(); applySettings(); onLocalChange();
+  if (S.sync.enabled && REPO_RE.test(S.sync.repo)) { // 다른 기기에서도 쓰도록 동기화 저장소에 올림
+    toast('글꼴을 저장소에 올리는 중…');
+    try {
+      const path = contentsUrl(S.sync.repo, `${UF_DIR}/${encodeURIComponent(name)}`), cur = await gh('GET', path + `?ref=${encodeURIComponent(S.sync.branch || 'main')}`);
+      await gh('PUT', path, { body: { message: `글꼴 추가: ${name}`, content: bytesToB64(new Uint8Array(buf)), branch: S.sync.branch || 'main', ...(cur?.json?.sha ? { sha: cur.json.sha } : {}) } });
+      toast('글꼴을 추가했습니다. 다른 기기에서도 쓸 수 있습니다');
+    } catch (e) { toast('이 기기에 추가했습니다 (저장소 업로드 실패: ' + e.message + ')'); }
+  } else toast('글꼴을 추가했습니다 (이 기기)');
+}
+async function delUserFont(name) {
+  if (!await confirmSheet(`'${ufLabel(name)}' 글꼴을 삭제할까요?`, '삭제')) return false;
+  S.userFonts = S.userFonts.filter(f => f.name !== name); if (S.fmt.font === 'u:' + name) S.fmt.font = 'base';
+  await DB.del('font:' + name); touchMeta(); await saveSettings(); applySettings(); onLocalChange();
+  if (S.sync.enabled && REPO_RE.test(S.sync.repo)) {
+    try {
+      const path = contentsUrl(S.sync.repo, `${UF_DIR}/${encodeURIComponent(name)}`), cur = await gh('GET', path + `?ref=${encodeURIComponent(S.sync.branch || 'main')}`);
+      if (cur?.json?.sha) await gh('DELETE', path, { body: { message: `글꼴 삭제: ${name}`, sha: cur.json.sha, branch: S.sync.branch || 'main' } });
+    } catch (e) { toast('저장소에서 지우지 못했습니다: ' + e.message); }
+  }
+  return true;
+}
 const DEF = {
   userName: '나', autoAuthorTag: true, startMode: 'text', startGroup: 'last', layout: 'list', postGrid: '2x3', desktopWidth: 'wide',
+  rowSize: 'm', rowLines: 1, listW: 20, postW: 40, ocr: 'device', userFonts: [],
   tsPos: 'head', sort: 'created', sortDir: 'asc',
   ts: { y: true, m: true, d: true, h: true, min: true }, hour12: false,
   fmt: { font: 'base', size: 16, tsize: 17, lh: 1.6, ls: 0, px: 16, py: 8 },
@@ -284,7 +340,7 @@ function previewLine(m) {
   return [m.eventDate ? `일정 ${m.eventDate.slice(5).replace('-', '.')}` : '', pv || (m.images?.length ? `사진 ${m.images.length}장` : '')].filter(Boolean).join(' · ');
 }
 /** 목록 한 줄(제목 60% · 시간 40% / 내용 두 줄) 또는 포스트 한 장 */
-function memoHTML(m, g, { inSearch = false, trash = false } = {}) {
+function memoHTML(m, g, { inSearch = false, trash = false, grip = false } = {}) {
   const sel = st.sel.has(m.id), cur = st.editingId === m.id, a = authorOf(m, g);
   const ts = S.tsPos === 'none' ? '' : fmtTs(m.createdAt);
   const pin = m.pinned && !trash ? PIN : '';
@@ -293,13 +349,58 @@ function memoHTML(m, g, { inSearch = false, trash = false } = {}) {
   }
   const left = trash ? `${Math.max(0, Math.ceil((m.trashedAt + TRASH_DAYS * 864e5 - Date.now()) / 864e5))}일 후 삭제` : ts;
   const rt = [inSearch ? g.name : '', a, left].filter(Boolean).join(' · ');
-  return `<div class="memo mrow${sel ? ' sel' : ''}${cur ? ' cur' : ''}" data-id="${esc(m.id)}">${st.selecting ? `<input type="checkbox" class="chk-box"${sel ? ' checked' : ''} tabindex="-1" aria-hidden="true">` : ''}<div class="r1"><span class="ttl">${pin}${esc(titleOf(m))}</span><span class="rt">${esc(rt)}</span></div><div class="pv">${esc(previewLine(m))}</div></div>`;
+  return `<div class="memo mrow${sel ? ' sel' : ''}${cur ? ' cur' : ''}${grip ? ' hasgrip' : ''}" data-id="${esc(m.id)}">${grip ? `<span class="grip" title="끌어서 순서 바꾸기" aria-label="끌어서 순서 바꾸기">${ico('grip')}</span>` : ''}${st.selecting ? `<input type="checkbox" class="chk-box"${sel ? ' checked' : ''} tabindex="-1" aria-hidden="true">` : ''}<div class="r1"><span class="ttl">${pin}${esc(titleOf(m))}</span><span class="rt">${esc(rt)}</span></div><div class="pv">${esc(previewLine(m))}</div></div>`;
 }
 function renderPins() {
   const box = $('#pinBox'), show = st.tab === 'memo' && !st.searching && !st.trash && !isPost();
   const pins = show ? filtered(memos).filter(m => m.pinned).sort(byPin) : [];
   box.classList.toggle('hidden', !pins.length); box.classList.toggle('selecting', st.selecting);
-  box.innerHTML = pins.map(m => memoHTML(m, curGroup())).join('');
+  const grip = pins.length > 1 && !st.selecting;
+  box.innerHTML = pins.map(m => memoHTML(m, curGroup(), { grip })).join('');
+}
+/** 고정 메모 순서: 위에서부터 pinned 값을 큰 수 → 작은 수로 다시 매김 (동기화되는 값) */
+function applyPinOrder(arr, base = Date.now()) { arr.forEach((m, i) => { m.pinned = base - i; }); return arr; }
+async function reorderPins(ids) {
+  const arr = ids.map(id => memos.find(m => m.id === id)).filter(m => m && m.pinned);
+  if ([...arr].sort(byPin).map(m => m.id).join() === arr.map(m => m.id).join()) return;
+  await upsertMany(applyPinOrder(arr)); render();
+}
+function bindPinDrag() { // 고정 메모 손잡이(⋮⋮)를 끌어서 순서 바꾸기
+  const box = $('#pinBox'); let drag = null;
+  box.addEventListener('pointerdown', e => {
+    const g = e.target.closest('.grip'); if (!g) return;
+    e.preventDefault(); const row = g.closest('.memo');
+    box.setPointerCapture(e.pointerId);
+    drag = { row, y: e.clientY, h: row.offsetHeight }; row.classList.add('dragging');
+  });
+  box.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const r = box.getBoundingClientRect(); // 상자 끝에 가까우면 자동 스크롤
+    if (e.clientY < r.top + 16) box.scrollTop -= 6; else if (e.clientY > r.bottom - 16) box.scrollTop += 6;
+    const prev = drag.row.previousElementSibling, next = drag.row.nextElementSibling, dy = e.clientY - drag.y;
+    if (dy > drag.h / 2 && next) { next.after(drag.row); drag.y += drag.h; }
+    else if (dy < -drag.h / 2 && prev) { prev.before(drag.row); drag.y -= drag.h; }
+    drag.row.style.transform = `translateY(${e.clientY - drag.y}px)`;
+  });
+  const end = () => {
+    if (!drag) return;
+    drag.row.style.transform = ''; drag.row.classList.remove('dragging'); drag = null;
+    reorderPins([...box.querySelectorAll('.memo')].map(x => x.dataset.id));
+  };
+  box.addEventListener('pointerup', end); box.addEventListener('pointercancel', end);
+}
+function bindSplitter() { // PC: 목록·입력창 경계선을 끌어서 목록 폭 15~40%
+  const sp = $('#splitter'); let on = false;
+  const key = () => (S.layout === 'post' ? 'postW' : 'listW');
+  sp.addEventListener('pointerdown', e => { e.preventDefault(); on = true; sp.setPointerCapture(e.pointerId); $('#app').classList.add('resizing'); });
+  sp.addEventListener('pointermove', e => {
+    if (!on) return;
+    S[key()] = Math.round(Math.min(40, Math.max(15, e.clientX / innerWidth * 100)) * 10) / 10;
+    document.documentElement.style.setProperty('--list-w', S[key()] + '%');
+  });
+  const end = () => { if (!on) return; on = false; $('#app').classList.remove('resizing'); saveSettings(); };
+  sp.addEventListener('pointerup', end); sp.addEventListener('pointercancel', end);
+  sp.addEventListener('dblclick', () => { S[key()] = DEF[key()]; saveSettings(); applySettings(); });
 }
 function renderList() {
   const pane = $('#listPane'), list = $('#memoList'), post = isPost();
@@ -313,14 +414,7 @@ function renderList() {
   const g = curGroup(), all = filtered(memos), cat = S.viewCat && catOf(S.viewCat);
   if (!all.length) { list.innerHTML = `<div class="empty">${cat ? `'${esc(cat.name)}' 카테고리에 메모가 없습니다<br>여기서 쓰면 이 카테고리로 저장됩니다` : '입력창에 바로 메모하세요'}</div>`; return; }
   const arr = post ? [...all.filter(m => m.pinned).sort(byPin), ...all.filter(m => !m.pinned)] : all.filter(m => !m.pinned);
-  const sep = !post && (S.sort === 'created' || S.sort === 'updated');
-  let html = '', last = '';
-  for (const m of arr) {
-    const dk = dayKey(S.sort === 'updated' ? m.updatedAt : m.createdAt);
-    if (sep && dk !== last) { html += `<div class="daysep">${fmtDay(dk)}</div>`; last = dk; }
-    html += memoHTML(m, g);
-  }
-  list.innerHTML = html;
+  list.innerHTML = arr.map(m => memoHTML(m, g)).join('');
   if (st.scrollBottom || (atBottom && S.sortDir === 'asc')) { pane.scrollTop = S.sortDir === 'asc' ? pane.scrollHeight : 0; st.scrollBottom = false; }
 }
 function renderTrash(list) {
@@ -352,9 +446,9 @@ function renderCal() {
   }
   const first = new Date(y, mo, 1).getDay(), today = dayKey(Date.now());
   let html = [...'일월화수목금토'].map(d => `<div class="dow">${d}</div>`).join('');
-  for (let i = 0; i < 42; i++) { // 칸 크기는 고정: 날짜·메모 개수·일정 점만 표시
+  for (let i = 0; i < 42; i++) { // 칸 크기 고정: 메모 있는 날 = 오른쪽 위 점 + 아래 개수(1개도 표시), 일정 = 왼쪽 위 테두리 점
     const d = new Date(y, mo, 1 - first + i), k = dayKey(d), b = by[k];
-    html += `<button class="day${d.getMonth() !== mo ? ' out' : ''}${k === today ? ' today' : ''}${k === st.calDay ? ' on' : ''}" data-k="${k}" aria-label="${fmtDay(k)} 메모 ${b?.n || 0}개${b?.ev ? `, 일정 ${b.ev}개` : ''}"><span>${d.getDate()}</span>${b?.n ? `<span class="n">${b.n}</span>` : ''}${b?.ev ? '<span class="evdot"></span>' : ''}</button>`;
+    html += `<button class="day${d.getMonth() !== mo ? ' out' : ''}${k === today ? ' today' : ''}${k === st.calDay ? ' on' : ''}" data-k="${k}" aria-label="${fmtDay(k)} 메모 ${b?.n || 0}개${b?.ev ? `, 일정 ${b.ev}개` : ''}"><span>${d.getDate()}</span>${b?.n ? `<span class="mdot"></span><span class="n">${b.n}</span>` : ''}${b?.ev ? '<span class="evdot"></span>' : ''}</button>`;
   }
   $('#calGrid').innerHTML = html;
   const box = $('#calDay');
@@ -387,8 +481,13 @@ function render() {
 }
 function applySettings() {
   const r = document.documentElement.style, f = S.fmt;
-  r.setProperty('--f-font', FONTS[f.font] || FONTS.base); r.setProperty('--f-size', f.size + 'px'); r.setProperty('--f-tsize', (f.tsize || f.size) + 'px'); r.setProperty('--f-lh', f.lh);
+  if (!fontOK(f.font)) f.font = 'base';
+  r.setProperty('--f-font', fontStack(f.font)); ensureFont(f.font); r.setProperty('--f-size', f.size + 'px'); r.setProperty('--f-tsize', (f.tsize || f.size) + 'px'); r.setProperty('--f-lh', f.lh);
   r.setProperty('--f-ls', f.ls + 'px'); r.setProperty('--f-px', f.px + 'px'); r.setProperty('--f-py', f.py + 'px');
+  const lines = +S.rowLines || 0; // 목록 행 크기: 위아래 여백 · 내용 줄 수(0 = 제목만)
+  r.setProperty('--row-pad', ({ s: 5, m: 8, l: 12 }[S.rowSize] || 8) + 'px'); r.setProperty('--row-lines', lines); r.setProperty('--row-gap', lines ? '2px' : '0px');
+  document.documentElement.classList.toggle('rl0', !lines);
+  r.setProperty('--list-w', (S.layout === 'post' ? S.postW : S.listW) + '%');
   const c = $('#composer'); c.classList.remove('w-narrow', 'w-wide', 'w-full'); c.classList.add('w-' + S.desktopWidth);
   renderHeader();
 }
@@ -530,7 +629,7 @@ function openCatSheet(ids) {
   const has = id => (ids ? targets().every(m => (m.cats || []).includes(id)) : composerCats().includes(id));
   const s = sheet('카테고리', `<p class="note" style="padding-top:0">${ids ? `선택한 메모 ${ids.length}개` : '이 메모'}에 붙일 카테고리를 누르세요. 여러 개를 고를 수 있습니다.</p>
 <div class="catchips" id="catChips"></div>
-<div class="inl"><input type="text" id="catNew" placeholder="새 카테고리 (예: 소설)" maxlength="30"><button class="btn" id="catAdd">추가</button></div>
+<div class="inl"><input type="text" id="catNew" placeholder="새 카테고리 이름" maxlength="30"><button class="btn" id="catAdd">추가</button></div>
 <div class="row"><button class="btn pri" data-x>완료</button></div>`);
   const draw = () => { s.el.querySelector('#catChips').innerHTML = S.cats.map(c => `<button class="chip${has(c.id) ? ' on' : ''}" data-c="${esc(c.id)}" aria-pressed="${has(c.id)}">${esc(c.name)}</button>`).join('') || '<span class="note">아직 카테고리가 없습니다. 아래에서 추가하세요.</span>'; };
   const apply = async (id, on) => {
@@ -634,6 +733,14 @@ async function finishMemo({ focus = false } = {}) { // 작성 완료 → 다음 
   if (focus) editor.focus({ preventScroll: true });
   maybeApplyUpdate();
 }
+function startScreen() { // 앱을 열면 입력 화면부터 (모바일: 전체화면 새 메모, 설정 '메모 목록'이면 목록)
+  if (!isDesk() && S.startMode === 'list') return;
+  if (!isDesk()) setExpanded(true);
+  editor.focus({ preventScroll: true });
+}
+async function goList() { // ✓ 버튼: 입력 화면 → 목록 (작성 중이면 저장)
+  await finishMemo(); editor.blur();
+}
 async function openMemo(id) {
   st.opening = true;
   try {
@@ -646,7 +753,8 @@ async function openMemo(id) {
       editor.innerHTML = m.body; $('#evDate').value = m.eventDate || '';
       renderAttach();
     }
-    render(); // 모바일도 전체화면으로 열지 않음: 아래 입력 박스에서 고치고 위 목록은 그대로 보임
+    if (!isDesk()) setExpanded(true); // 모바일: 목록에서 누르면 전체화면 메모
+    render();
     editor.focus({ preventScroll: true });
     const r = document.createRange(); r.selectNodeContents(editor); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r);
   } finally { st.opening = false; }
@@ -708,12 +816,46 @@ const loadTess = () => tessP ||= new Promise((res, rej) => {
   s.onload = () => res(window.Tesseract); s.onerror = () => { tessP = null; rej(new Error('OCR 엔진을 불러오지 못했습니다 (첫 사용 시 인터넷 필요)')); };
   document.head.append(s);
 });
+let tessW;
+const tessWorker = async () => { // 인식기 한 번 만들어 재사용(언어 데이터 재로딩 방지)
+  if (!tessW) tessW = (async () => { const w = await (await loadTess()).createWorker('kor+eng'); await w.setParameters({ preserve_interword_spaces: '1' }); return w; })().catch(e => { tessW = null; throw e; });
+  return tessW;
+};
+/** OCR 전처리: 작은 사진 확대 + 흑백 + 명암 늘이기(기울어진 글씨·흐린 사진 인식률 향상) */
+function prepOCR(src) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(3, Math.max(1, 2000 / Math.max(img.width, img.height))), c = document.createElement('canvas');
+      c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+      const x = c.getContext('2d', { willReadFrequently: true }); x.imageSmoothingQuality = 'high'; x.drawImage(img, 0, 0, c.width, c.height);
+      const d = x.getImageData(0, 0, c.width, c.height), p = d.data, hist = new Uint32Array(256);
+      for (let i = 0; i < p.length; i += 4) { const g = (p[i] * 299 + p[i + 1] * 587 + p[i + 2] * 114) / 1000 | 0; p[i] = g; hist[g]++; }
+      const n = p.length / 4; let lo = 0, hi = 255, acc = 0; // 아래·위 2%를 잘라 명암 범위를 0~255로
+      for (; lo < 255 && (acc += hist[lo]) < n * 0.02; lo++);
+      acc = 0; for (; hi > 0 && (acc += hist[hi]) < n * 0.02; hi--);
+      const k = 255 / Math.max(1, hi - lo);
+      for (let i = 0; i < p.length; i += 4) { const v = Math.min(255, Math.max(0, (p[i] - lo) * k)); p[i] = p[i + 1] = p[i + 2] = v; }
+      x.putImageData(d, 0, 0); res(c.toDataURL('image/png'));
+    };
+    img.onerror = () => rej(new Error('이미지를 읽을 수 없습니다'));
+    img.src = src;
+  });
+}
+async function aiOCR(dataUrl) { // 설정 › AI 요약 › 글자 인식 = AI: 기울임·손글씨·복잡한 배치에 강함(사진이 제공자에게 전송됨)
+  const [, mime, data] = dataUrl.match(/^data:(image\/[\w+.-]+);base64,(.+)$/) || [];
+  if (!data) throw new Error('이미지 형식 오류');
+  let out = '';
+  for await (const t of streamAI('이 사진에 있는 글자를 모두 그대로 옮겨 적으세요. 줄바꿈과 순서를 유지하고, 설명이나 머리말 없이 글자만 출력하세요. 글자가 없으면 빈 응답을 주세요.', '당신은 정확한 OCR 엔진입니다. 기울임꼴·손글씨·장식 글꼴도 읽습니다. 읽을 수 없는 글자는 추측하지 말고 생략합니다.', undefined, { mime, data })) out += t;
+  return out;
+}
 async function runOCR(i, btn) {
   btn.textContent = '인식 중…'; btn.disabled = true;
   try {
-    const T = await loadTess();
-    const { data } = await T.recognize(st.images[i], 'kor+eng');
-    const text = data.text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    let raw;
+    if (S.ocr === 'ai') raw = await aiOCR(st.images[i]);
+    else raw = (await (await tessWorker()).recognize(await prepOCR(st.images[i]))).data.text;
+    const text = raw.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     if (text) insertText((mtext({ id: '_', body: editor.innerHTML }) ? '\n' : '') + text); else toast('인식된 글자가 없습니다');
   } catch (e) { toast(e.message || 'OCR 실패'); }
   btn.textContent = '글자 인식'; btn.disabled = false;
@@ -886,14 +1028,16 @@ async function* sse(body) {
     }
   }
 }
-async function* streamAI(prompt, system, signal) {
+async function* streamAI(prompt, system, signal, image = null) { // image: {mime, data(base64)} — 사진 글자 인식(OCR)용
   const p = S.ai.provider, key = await Secrets.get(p), model = S.ai.model[p];
   if (!key) throw new AIError(`${AI_INFO[p].name} API 키가 없습니다. 설정 › AI 요약에서 키를 등록하세요.`);
+  const cContent = image ? [{ type: 'image', source: { type: 'base64', media_type: image.mime, data: image.data } }, { type: 'text', text: prompt }] : prompt;
+  const gParts = image ? [{ inlineData: { mimeType: image.mime, data: image.data } }, { text: prompt }] : [{ text: prompt }];
   let r;
   try {
     r = p === 'claude'
-      ? await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal, headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }, body: JSON.stringify({ model, max_tokens: 4096, stream: true, system, messages: [{ role: 'user', content: prompt }] }) })
-      : await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, { method: 'POST', signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: prompt }] }] }) });
+      ? await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal, headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }, body: JSON.stringify({ model, max_tokens: 4096, stream: true, system, messages: [{ role: 'user', content: cContent }] }) })
+      : await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, { method: 'POST', signal, headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: gParts }] }) });
   } catch (e) { if (e.name === 'AbortError') throw e; throw new AIError('네트워크 오류입니다. 인터넷 연결을 확인하세요.'); }
   if (!r.ok) throw await aiHttpError(r, p);
   for await (const data of sse(r.body)) {
@@ -1055,12 +1199,13 @@ async function syncNow(kind = 'auto') {
       if (data && (data.updatedAt || 0) > (S.metaUpdatedAt || 0)) {
         S.groups = validGroups(data.groups); S.presets = validPresets(data.presets); S.metaUpdatedAt = data.updatedAt;
         if (Array.isArray(data.cats)) S.cats = validCats(data.cats); // 이전 버전이 쓴 meta에는 cats가 없음 → 로컬 유지
+        if (Array.isArray(data.fonts)) S.userFonts = validFonts(data.fonts);
         if (!S.groups.some(g => g.id === S.currentGroup)) S.currentGroup = 'me';
         if (S.viewCat && !catOf(S.viewCat)) S.viewCat = '';
         await saveSettings(); applySettings();
       }
       const localNewer = (S.metaUpdatedAt || 0) > (prev.at || 0) && !(data && (data.updatedAt || 0) >= S.metaUpdatedAt);
-      return !sha || localNewer ? { app: 'simplememo', v: 1, updatedAt: S.metaUpdatedAt || Date.now(), groups: S.groups, presets: S.presets, cats: S.cats } : null;
+      return !sha || localNewer ? { app: 'simplememo', v: 1, updatedAt: S.metaUpdatedAt || Date.now(), groups: S.groups, presets: S.presets, cats: S.cats, fonts: S.userFonts } : null;
     });
     SS._meta.at = t0;
     for (const g of S.groups) {
@@ -1270,6 +1415,14 @@ const numTxt = (v, unit) => `${Math.round(v * 100) / 100}${unit}`;
 const fStep = (l, p, d, min, max, unit = '') => `<div><span class="lbl">${l}</span><div class="step" data-s="${p}" data-d="${d}" data-min="${min}" data-max="${max}" data-u="${unit}"><button type="button" data-dir="-1" aria-label="${l} 줄이기">−</button><output>${numTxt(getPath(S, p), unit)}</output><button type="button" data-dir="1" aria-label="${l} 늘리기">+</button></div></div>`;
 const fPair = (a, b) => `<div class="field pair">${a}${b}</div>`;
 const secretRow = (name, ph, link, linkText) => `<div class="field"><span class="lbl">${name === 'github' ? 'GitHub 토큰' : 'API 키'} <small style="font-weight:400;color:var(--sub)">· ${Secrets.has(name) ? '저장됨 (암호화)' : '미등록'}</small></span><div class="inl"><input type="password" id="sec-${name}" placeholder="${esc(ph)}" autocomplete="off"><button class="btn" data-sec-save="${name}">저장</button><button class="btn danger" data-sec-del="${name}">키 삭제</button></div><span class="desc"><a href="${link}" target="_blank" rel="noopener">${linkText}</a></span></div>`;
+function fontField() { // 글꼴 버튼 + '＋ 내 글꼴 추가' + 내 글꼴 목록(삭제)
+  const opts = [['base', '기본'], ...GFONTS.map(f => [f.id, f.name]), ...S.userFonts.map(f => ['u:' + f.name, ufLabel(f.name)])];
+  const kb = n => (n > 1048576 ? (n / 1048576).toFixed(1) + 'MB' : Math.round(n / 1024) + 'KB');
+  return `<div class="field"><span class="lbl">글꼴</span><div class="chips" data-s="fmt.font" style="--cols:3">${opts.map(([v, t]) => `<button type="button" data-v="${esc(v)}" aria-pressed="${pressed(v, S.fmt.font)}">${esc(t)}</button>`).join('')}<button type="button" id="ufAdd">＋ 내 글꼴 추가</button></div>
+<input type="file" id="ufFile" accept=".ttf,.otf,.woff,.woff2" hidden>
+${S.userFonts.map(f => `<div class="ufrow"><span class="grow">${esc(f.name)}</span><span class="desc" style="margin:0">${kb(f.size)}</span><button class="btn danger" data-ufdel="${esc(f.name)}">삭제</button></div>`).join('')}
+<span class="desc">본명조·나눔명조·나눔고딕은 처음 고를 때 인터넷에서 받습니다. 내 글꼴(TTF·OTF·WOFF·WOFF2, 20MB 이하)은 동기화를 켜면 저장소에 보관되어 모든 기기에서 씁니다. 글꼴 사용권(라이선스)은 직접 확인하세요.</span></div>`;
+}
 function catRows() {
   return S.cats.map((c, i) => `<tr data-i="${i}"><td><input data-ck="name" value="${esc(c.name)}" maxlength="30" aria-label="카테고리 이름"></td><td style="color:var(--sub);text-align:right">${memos.filter(m => alive(m) && (m.cats || []).includes(c.id)).length}개</td><td><button class="ib danger" data-cdel="${i}" aria-label="카테고리 삭제">${ico('x')}</button></td></tr>`).join('');
 }
@@ -1293,20 +1446,22 @@ function openSettings(openSec) {
 <details class="sec"><summary>기본</summary>
 ${fText('사용자 이름', 'userName', '메모방에 표시될 이름')}
 ${fChips('앱 열 때 보여줄 메모방', 'startGroup', [['last', '마지막으로 본 곳'], ...S.groups.map(g => [g.id, g.name])], { cols: 2 })}
-${fChips('앱 시작 시', 'startMode', [['text', '바로 타이핑'], ['voice', '음성 메모 바로 시작']], { desc: '아이폰 홈 화면 앱은 실행할 때마다 마이크 허용을 물을 수 있습니다(iOS 제한). 바로 타이핑을 권장합니다.' })}
+${fChips('앱 시작 시', 'startMode', [['text', '입력 화면'], ['list', '메모 목록'], ['voice', '음성 메모']], { desc: '입력 화면: 앱을 열면(5분 넘게 나갔다 와도) 새 메모 화면부터. ✓ 버튼으로 바로 목록. 아이폰은 OS 제한으로 화면을 한 번 눌러야 키보드가 올라옵니다.' })}
 ${fToggle('메모방에서 작성자 자동 태그', 'autoAuthorTag', '공유 메모방에 쓴 메모에 #작성자이름 태그를 붙입니다')}</details>
 <details class="sec"><summary>메모 목록</summary>
-${fChips('보기 방식', 'layout', [['list', '목록'], ['post', '포스트']], { desc: '목록: 제목·시간과 내용 두 줄. 포스트: 포스트잇처럼 한 화면에 여러 장, 눌러서 골라 한꺼번에 병합(길게 누르면 열기).' })}
+${fChips('보기 방식', 'layout', [['list', '목록'], ['post', '포스트']], { desc: '목록: 제목·시간과 내용. 포스트: 포스트잇처럼 한 화면에 여러 장, 눌러서 골라 한꺼번에 병합(길게 누르면 열기).' })}
+${fChips('행 크기', 'rowSize', [['s', '작게'], ['m', '보통'], ['l', '크게']])}
+${fChips('행 내용', 'rowLines', [[0, '제목만'], [1, '제목 + 1줄'], [2, '제목 + 2줄']])}
 ${fChips('포스트 배치 (가로×세로)', 'postGrid', [['1x2', '1×2'], ['1x3', '1×3'], ['2x2', '2×2'], ['2x3', '2×3'], ['3x3', '3×3']], { cols: 5 })}
 ${fChips('작성 시각', 'tsPos', [['head', '표시'], ['none', '숨김']])}
 ${fChips('정렬 기준', 'sort', [['created', '작성시간'], ['updated', '최근 수정'], ['event', '일정일'], ['title', '제목']], { cols: 4 })}
 ${fChips('정렬 방향', 'sortDir', [['asc', '최신이 아래'], ['desc', '최신이 위']])}
-${fChips('PC 입력창 폭', 'desktopWidth', [['narrow', '좁게'], ['wide', '넓게'], ['full', '전체']])}</details>
+${fChips('PC 입력창 폭', 'desktopWidth', [['narrow', '좁게'], ['wide', '넓게'], ['full', '전체']], { desc: 'PC 목록 폭은 목록과 입력창 사이 경계선을 끌어서 화면의 15~40%로 조절합니다(두 번 클릭 = 기본값).' })}</details>
 <details class="sec"><summary>시간 표시</summary>
 <div class="field"><span class="lbl">표시 항목</span><div class="chips">${[['y', '연'], ['m', '월'], ['d', '일'], ['h', '시'], ['min', '분']].map(([k, t]) => `<button type="button" data-tg="ts.${k}" aria-pressed="${!!S.ts[k]}">${t}</button>`).join('')}</div><span class="desc">예시: <b id="tsPrev">${esc(fmtTs(Date.now()))}</b></span></div>
 ${fToggle('12시간제 (AM/PM)', 'hour12')}</details>
 <details class="sec"><summary>글꼴 · 서식</summary>
-${fChips('글꼴', 'fmt.font', [['base', '기본'], ['system', '시스템'], ['serif', '명조'], ['mono', '고정폭']])}
+${fontField()}
 ${fPair(fStep('제목 글자 크기', 'fmt.tsize', 1, 12, 32, 'px'), fStep('본문 글자 크기', 'fmt.size', 1, 12, 26, 'px'))}
 ${fPair(fStep('줄 간격', 'fmt.lh', 0.1, 1.1, 2.4), fStep('글자 간격', 'fmt.ls', 0.1, -1, 3, 'px'))}
 ${fPair(fStep('좌우 여백', 'fmt.px', 2, 4, 40, 'px'), fStep('위아래 여백', 'fmt.py', 2, 2, 30, 'px'))}
@@ -1314,7 +1469,7 @@ ${fPair(fStep('좌우 여백', 'fmt.px', 2, 4, 40, 'px'), fStep('위아래 여�
 <details class="sec"><summary>카테고리</summary>
 <div class="note">메모 하나에 여러 카테고리를 붙일 수 있습니다. 상단 가운데 제목을 눌러 카테고리별로 보고, 그 상태에서 쓰는 메모는 자동으로 그 카테고리에 들어갑니다. 입력창 + 메뉴 › 카테고리, 또는 여러 개 선택 후 폴더 버튼으로 지정합니다.</div>
 <table class="ptable"><colgroup><col><col style="width:64px"><col style="width:44px"></colgroup><tbody id="cBody">${catRows()}</tbody></table>
-<div class="inl" style="padding:0 0 16px"><input type="text" id="cNew" placeholder="새 카테고리 (예: 소설, 웹앱)" maxlength="30"><button class="btn" id="cAdd">추가</button></div></details>
+<div class="inl" style="padding:0 0 16px"><input type="text" id="cNew" placeholder="새 카테고리 이름" maxlength="30"><button class="btn" id="cAdd">추가</button></div></details>
 <details class="sec"><summary>퀵슬롯</summary>
 <div class="note">입력창 + 메뉴에 표시됩니다. 완료체크: 누르면 바로 "복약 완료" 기록 · 선택: 선택지 중 하나 기록 · 숫자: 값 입력 후 기록 · 체크리스트: 입력창에 체크리스트 삽입. 태그는 자동으로 붙습니다.</div>
 <table class="ptable"><colgroup><col style="width:20%"><col style="width:19%"><col><col style="width:11%"><col style="width:14%"><col style="width:44px"></colgroup>
@@ -1337,7 +1492,8 @@ ${syncStatusHTML()}<div id="remoteRes" class="note" style="padding-top:0"></div>
 ${fChips('제공자', 'ai.provider', [['claude', 'Claude (Anthropic)'], ['gemini', 'Gemini (Google)']])}
 ${secretRow(p, info.ph, info.keyUrl, '키 발급 방법')}
 <div class="field"><span class="lbl">모델</span><div class="inl"><input type="text" data-s="ai.model.${p}" value="${esc(S.ai.model[p])}" list="modelList" autocomplete="off"><button class="btn" id="aiTest">연결 테스트</button></div>
-<datalist id="modelList"></datalist><span class="desc" id="aiTestRes">API 키는 이 브라우저에만 AES-GCM으로 암호화 저장되고, 요약 시 ${info.name} API로만 직접 전송됩니다.</span></div></details>
+<datalist id="modelList"></datalist><span class="desc" id="aiTestRes">API 키는 이 브라우저에만 AES-GCM으로 암호화 저장되고, 요약 시 ${info.name} API로만 직접 전송됩니다.</span></div>
+${fChips('사진 글자 인식(OCR)', 'ocr', [['device', '이 기기에서'], ['ai', 'AI로 (더 정확)']], { desc: `이 기기에서: 무료, 사진이 밖으로 나가지 않음. 반듯한 인쇄 글자에 적합하고 기울임꼴·손글씨는 정확도가 낮습니다.<br>AI로: 기울임꼴·손글씨·장식 글꼴까지 잘 읽지만 <b>사진이 ${info.name}에 전송</b>되고 API 사용료가 듭니다(위 키 사용).` })}</details>
 <details class="sec"><summary>가져오기 · 내보내기</summary>
 <div class="field"><div class="inl"><button class="btn" id="exJson">전체 백업 (JSON)</button><button class="btn" id="exMd">현재 메모방 Markdown</button><button class="btn" id="exSn">Simplenote용 JSON</button><button class="btn" id="imBtn">가져오기</button></div>
 <input type="file" id="imFile" accept=".json,.txt,.md,.markdown,text/*" multiple hidden>
@@ -1352,8 +1508,7 @@ ${secretRow(p, info.ph, info.keyUrl, '키 발급 방법')}
 <details class="sec"><summary>앱 정보 · 업데이트</summary>
 <div class="field"><span class="lbl">현재 버전</span><span class="ver">v${APP_VERSION}</span></div>
 ${fToggle('자동 업데이트', 'autoUpdate', '새 버전을 받아 두었다가 메모를 쓰고 있지 않을 때 적용합니다. 끄면 메뉴에 \'새 버전으로 업데이트\'가 표시됩니다.')}
-<div class="field"><span class="lbl">수동 업데이트</span><div class="inl"><button class="btn" id="updCheck">${Upd.ready ? '지금 업데이트' : '업데이트 확인'}</button><span id="updRes" class="desc" style="margin:0">${Upd.ready ? '새 버전이 준비되었습니다' : ''}</span></div></div>
-<div class="field"><span class="lbl">변경 내역</span><ul class="clog">${CHANGELOG.map(([v, d, items]) => `<li><b>v${v}</b> · ${d}<br>${items.map(esc).join('<br>')}</li>`).join('')}</ul></div></details>
+<div class="field"><span class="lbl">수동 업데이트</span><div class="inl"><button class="btn" id="updCheck">${Upd.ready ? '지금 업데이트' : '업데이트 확인'}</button><span id="updRes" class="desc" style="margin:0">${Upd.ready ? '새 버전이 준비되었습니다' : ''}</span></div></div></details>
 </div>`;
   el.classList.remove('hidden');
   if (openSec) {
@@ -1388,6 +1543,9 @@ function bindSettings() {
     }
   });
   el.addEventListener('click', async e => {
+    if (e.target.closest('#ufAdd')) return el.querySelector('#ufFile').click();
+    const ud = e.target.closest('[data-ufdel]');
+    if (ud) { if (await delUserFont(ud.dataset.ufdel)) openSettingsKeep('글꼴 · 서식'); return; }
     const chip = e.target.closest('.chips[data-s] > button');
     if (chip) {
       const p = chip.parentElement.dataset.s, cur = getPath(S, p);
@@ -1486,7 +1644,10 @@ function bindSettings() {
     openSettingsKeep(t.id === 'pAdd' || t.dataset.pdel ? '퀵슬롯' : '메모방 · 공유');
   });
   el.addEventListener('keydown', e => { if (e.target.id === 'cNew' && e.key === 'Enter') { e.preventDefault(); el.querySelector('#cAdd').click(); } });
-  el.addEventListener('change', e => { if (e.target.id === 'imFile' && e.target.files.length) importFiles([...e.target.files]); });
+  el.addEventListener('change', async e => {
+    if (e.target.id === 'imFile' && e.target.files.length) importFiles([...e.target.files]);
+    if (e.target.id === 'ufFile' && e.target.files[0]) { const f = e.target.files[0]; e.target.value = ''; await addUserFont(f); openSettingsKeep('글꼴 · 서식'); }
+  });
 }
 function openSettingsKeep(secTitle) { // 다시 그려도 보던 섹션·스크롤 유지
   const scroll = $('#settings').scrollTop; openSettings(); $('#settings').scrollTop = scroll;
@@ -1517,7 +1678,7 @@ async function openFromSearch(id) {
 function bindMemoEvents(box) {
   let timer, sx, sy, longFired = false;
   box.addEventListener('pointerdown', e => {
-    const el = e.target.closest('.memo'); if (!el || e.button > 0 || st.searching || st.trash) return;
+    const el = e.target.closest('.memo'); if (!el || e.button > 0 || st.searching || st.trash || e.target.closest('.grip')) return;
     longFired = false; sx = e.clientX; sy = e.clientY;
     timer = setTimeout(async () => {
       longFired = true; navigator.vibrate?.(15);
@@ -1532,6 +1693,7 @@ function bindMemoEvents(box) {
   box.addEventListener('click', async e => {
     if (longFired) { longFired = false; return; }
     if (e.target.closest('#trashEmpty')) { emptyTrash(); return; }
+    if (e.target.closest('.grip')) return;
     const chip = e.target.closest('.tagcloud [data-tag]'); if (chip) { openSearch('#' + chip.dataset.tag); return; }
     const el = e.target.closest('.memo'); if (!el) return;
     const id = el.dataset.id;
@@ -1543,9 +1705,10 @@ function bindMemoEvents(box) {
   });
   box.addEventListener('dblclick', async e => { const el = e.target.closest('.memo.post'); if (!el) return; await setSelecting(false); openMemo(el.dataset.id); }); // PC: 포스트 두 번 클릭 = 열기
 }function bind() {
-  bindMemoEvents($('#memoList')); bindMemoEvents($('#pinBox')); bindMemoEvents($('#calDay')); bindSettings();
+  bindMemoEvents($('#memoList')); bindMemoEvents($('#pinBox')); bindMemoEvents($('#calDay')); bindSettings(); bindPinDrag(); bindSplitter();
   const keep = b => b.addEventListener('pointerdown', e => e.preventDefault()); // 누를 때 입력창 포커스(모바일 키보드) 유지
-  ['#btnPlus', '#btnPhoto', '#btnMic'].forEach(s => keep($(s)));
+  ['#btnPlus', '#btnPhoto', '#btnMic', '#btnList'].forEach(s => keep($(s)));
+  $('#btnList').onclick = goList;
   $('#btnMenu').onclick = openMainMenu;
   $('#groupBtn').onclick = openGroupMenu;
   $('#btnSearch').onclick = () => openSearch('');
@@ -1587,7 +1750,7 @@ function bindMemoEvents(box) {
   $('#btnMic').onclick = toggleMic;
   $('#btnPhoto').onclick = () => { st.keep = Date.now(); $('#fileImg').click(); };
   $('#fileImg').onchange = e => { st.keep = 0; addImages([...e.target.files]); e.target.value = ''; };
-  $('#btnDone').onclick = () => finishMemo();
+  $('#btnDone').onclick = goList;
   $('#btnHist').onclick = openHistory;
   $('#btnDelOne').onclick = async () => { const id = st.editingId; if (id && await deleteMemos([id])) { resetComposer(); render(); } };
   $('#btnShareOne').onclick = async () => { await flushEdit(); const m = memos.find(x => x.id === st.editingId); if (m) shareText(memoPlain(m)); };
@@ -1611,12 +1774,17 @@ function bindMemoEvents(box) {
   addEventListener('pagehide', () => { flushEdit().then(() => { if (pendingList().length) syncNow(); }); }); // 닫을 때
   document.addEventListener('visibilitychange', async () => {
     if (document.visibilityState === 'hidden') { // 백그라운드·다른 탭/앱으로 갈 때
+      st.hiddenAt = Date.now();
       await flushEdit();
       if (S.sync.enabled && pendingList().length) syncNow();
       maybeApplyUpdate();
     } else { // 다시 볼 때
       syncSoon(); purgeTrash(); Upd.reg?.update().catch(() => {});
-      if (st.tab === 'memo' && !st.trash && !st.searching && !st.selecting && !$('#modalRoot').children.length && $('#settings').classList.contains('hidden')) editor.focus({ preventScroll: true });
+      if (st.tab === 'memo' && !st.trash && !st.searching && !st.selecting && !$('#modalRoot').children.length && $('#settings').classList.contains('hidden')) {
+        // 5분 넘게 나가 있다가 돌아오면 앱을 새로 연 것처럼 입력 화면부터
+        if (!isDesk() && st.hiddenAt && Date.now() - st.hiddenAt > 5 * 60000 && !st.expanded) { await finishMemo(); startScreen(); }
+        else if (isDesk() || st.expanded) editor.focus({ preventScroll: true });
+      }
     }
   });
   // 모바일 키보드가 올라올 때 화면 높이 맞춤 + 문서가 밀려 올라가지 않게(노치 아래 흐려짐 방지)
@@ -1663,6 +1831,10 @@ function selfTest() {
   eq('ingest 카테고리·고정·휴지통', [ic.cats, ic.pinned, ic.trashedAt], [['c1'], 5, 0]);
   eq('validCats 검증', validCats([{ id: 'c1', name: ' 소설 ' }, { id: 'c1', name: '중복' }, { id: '<x>', name: 'a' }, { id: 'c2', name: '' }]), [{ id: 'c1', name: '소설' }]);
   eq('휴지통 메모는 목록 제외', [alive({ deleted: false, trashedAt: 0 }), alive({ deleted: false, trashedAt: 1 }), alive({ deleted: true })], [true, false, false]);
+  const pa = applyPinOrder([{ id: 'x', pinned: 1 }, { id: 'y', pinned: 9 }, { id: 'z', pinned: 5 }], 100);
+  eq('고정 순서: 끈 순서대로 정렬', [...pa].sort(byPin).map(m => m.id), ['x', 'y', 'z']);
+  eq('validFonts 검증', validFonts([{ name: '내글꼴.ttf', size: 10 }, { name: '../x.ttf' }, { name: 'a.exe' }, { name: '내글꼴.ttf' }]), [{ name: '내글꼴.ttf', size: 10 }]);
+  eq('글꼴 스택', [fontStack('NanumGothic').startsWith('"Nanum Gothic"'), fontStack('u:a.ttf').startsWith(`"${ufFamily('a.ttf')}"`), fontStack('base') === BASE_FONT], [true, true, true]);
   console.log('[selftest] OK', ok.length, 'FAIL', fail.length, fail);
   return { ok: ok.length, fail };
 }
@@ -1674,6 +1846,8 @@ function selfTest() {
   if (!S.groups.some(g => g.id === S.currentGroup)) S.currentGroup = 'me';
   if (S.layout !== 'post') S.layout = 'list'; // v2.0의 대화/카드 → 목록
   S.cats = validCats(S.cats); if (S.viewCat && !catOf(S.viewCat)) S.viewCat = '';
+  S.userFonts = validFonts(S.userFonts);
+  if (S.fmt.font === 'serif') S.fmt.font = 'NotoSerifKR'; // v2.1 이전 글꼴 값 → 새 목록 (그 외 없는 값은 applySettings에서 기본)
   SS = (await DB.get('syncState')) || {};
   memos = (await DB.all()) || [];
   applySettings(); bind();
@@ -1687,7 +1861,7 @@ function selfTest() {
   if (shared || draft) { editor.innerHTML = shared ? textToHtml(shared) : sanitize(draft); st.dirty = true; await flushEdit(); localStorage.removeItem('sm.draft'); }
   if (prm.toString() && !prm.has('selftest')) history.replaceState(null, '', location.pathname);
   render(); setupSync();
-  editor.focus({ preventScroll: true });
+  startScreen();
   if (!S.onboarded && !prm.has('selftest')) { if (memos.length) { S.onboarded = true; saveSettings(); } else openOnboarding(); } // 기존 사용자는 건너뜀
   if (prm.get('voice') === '1' || S.startMode === 'voice') toggleMic();
   syncSoon(0); // 앱 열 때

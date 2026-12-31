@@ -23,10 +23,11 @@ claude.ai 채팅(2026-12-11)에서 v1을 만들었고, 이 문서를 기준으�
 |---|---|
 | `index.html` | 마크업 + 전체 CSS(라이트/다크, 모바일/데스크톱 미디어쿼리), CSP meta |
 | `app.js` | 앱 전체 로직(약 1,170줄, 아래 섹션 순서) |
-| `sw.js` | 오프라인 캐시(캐시 우선, 버전 단위 교체). **배포 시 `VERSION`과 app.js `APP_VERSION`·`CHANGELOG`를 같이 올릴 것.** 안 올리면 사용자에게 새 파일이 전달되지 않는다 |
+| `sw.js` | 오프라인 캐시(캐시 우선, 버전 단위 교체). **배포 시 `VERSION`과 app.js `APP_VERSION`을 같이 올리고 `CHANGELOG.md`에 기록할 것(앱 안에는 변경 내역 표시 안 함).** 안 올리면 사용자에게 새 파일이 전달되지 않는다 |
 | `manifest.webmanifest` | PWA 설치, 앱 바로가기(새 메모/음성), share_target(GET) |
 | `icons/` | 192/512/maskable/apple-touch/favicon PNG. 원본 `icon-source.webp` |
-| `tools/make-icons.ps1` | 원본에서 흰 도형만 추출해 `#004806` 바탕 PNG 생성 (Windows PowerShell, WPF) |
+| `tools/make-icons.ps1` | 원본에서 초록 그림만 추출해 흰 바탕 + `#004806` 그림 PNG 생성 (Windows PowerShell, WPF) |
+| `CHANGELOG.md` | 버전별 변경 내역 (개발용, 앱에 표시 안 함) |
 | `README.md` | 사용자용 배포·설정 안내 |
 
 `app.js` 섹션 순서: base64 → IndexedDB(`DB`) → 암호화(`Secrets`) → 설정(`DEF`, `S`) → 정화·텍스트(`sanitize`, `textOf`, `tagsOf`) → 메모 모델(`newMemo`, `ingest`, `mergeLists`, `mergeBody`, `upsert`, `tombstone`) → 필터·정렬 → 렌더링 → 공용 UI(`sheet`, `toast`) → 작성기(편집·이미지·OCR·음성·서식툴바·프리셋) → 선택·병합 → AI 요약 → GitHub 동기화 → 가져오기/내보내기 → 설정 화면 → 이벤트 바인딩 → `selfTest` → `init`
@@ -125,7 +126,16 @@ claude.ai 채팅(2026-12-11)에서 v1을 만들었고, 이 문서를 기준으�
 - 달력 칸 고정 42px(날짜·개수·일정 점만). 글꼴: 제목 크기(`fmt.tsize`)·본문 크기 분리. 설정 화면은 Simple Viewer 구성(굵은 항목명+설명, 같은 폭 선택 버튼, −/+).
 - 음성: 인식기 객체 재사용(앱이 켜져 있는 동안 권한 재요청 방지).
 
+## v2.2 (2026-12-31) 변경 요약 — 상세는 CHANGELOG.md
+- 모바일 흐름: 시작 = 전체화면 새 메모(`startScreen`, `S.startMode` text/list/voice, 5분 이상 숨김 후 복귀 시 다시), ✓ `#btnList`·← `#btnDone` = `goList`, 목록에서 메모 열면 전체화면. 전체화면 높이는 `--app-h`(키보드 위까지).
+- 행 높이: `--row-pad`(S.rowSize s/m/l = 5/8/12px) · `--row-lines`(S.rowLines 0~2) → `--row-h`. 날짜 구분 제거.
+- 고정 메모 순서: `bindPinDrag` → `reorderPins` → `applyPinOrder`(pinned = base − i). PC 분할바 `bindSplitter` → `S.listW`/`S.postW`(%, 15~40, 기기별) → `--list-w`.
+- 달력: `.mdot`(메모) + `.n`(개수), `.evdot`(일정, 테두리 점).
+- OCR: `prepOCR`(확대·흑백·명암) + `tessWorker` 재사용, `S.ocr='ai'`면 `aiOCR`(streamAI에 image 인자).
+- 글꼴: `GFONTS` 3종(Google Fonts, CSP style-src/font-src 추가, SW가 캐시), 내 글꼴 `u:<파일명>` — IndexedDB kv `font:<이름>`에 보관, 동기화 시 `simplememo/fonts/<이름>` 업로드·다운로드(blobs API), 목록 `S.userFonts`는 meta.json `fonts`로 동기화(`validFonts`).
+
 ## 미완료 · 후속 과제 (우선순위 순)
+0. **v2.2 미검증:** Google Fonts·내 글꼴 저장소 업로드·AI OCR·Tesseract 실제 인식(개발 환경 외부 네트워크 제한). 고정 메모 드래그는 터치 실기기 확인 필요.
 1. ~~첫 실행 안내 화면~~ 완료(2026-12-30, `openOnboarding`): 이름 입력 + 이 기기에만 저장 / GitHub 동기화 / 초대코드 참여. `S.onboarded`로 1회만, 메모가 이미 있는 기존 사용자는 건너뜀.
 1-1. **노치 불투명 버그:** 헤더를 흰색 불투명+safe-area로 고치고 문서 스크롤을 막았으나 실제 아이폰에서 확인 필요.
 1-2. ~~아이콘 PNG~~ 완료(v2.1).
@@ -146,9 +156,9 @@ claude.ai 채팅(2026-12-11)에서 v1을 만들었고, 이 문서를 기준으�
 ## 검증 방법
 ```bash
 python3 -m http.server 8765        # 저장소 폴더에서
-# 브라우저: http://localhost:8765/?selftest=1 → 콘솔 "[selftest] OK 24 FAIL 0"
+# 브라우저: http://localhost:8765/?selftest=1 → 콘솔 "[selftest] OK 27 FAIL 0"
 ```
-- `selfTest()`의 검증 항목: sanitize, textOf, tagsOf, fmtTs(24h/12h/부분표시), mergeLists, mergeBody, ingest, b64, matchQuery(검색), pushRev(이력), ingest 카테고리·고정·휴지통, validCats, alive
+- `selfTest()`의 검증 항목: sanitize, textOf, tagsOf, fmtTs(24h/12h/부분표시), mergeLists, mergeBody, ingest, b64, matchQuery(검색), pushRev(이력), ingest 카테고리·고정·휴지통, validCats, alive, 고정 순서(applyPinOrder), validFonts, 글꼴 스택
 - 서비스 워커가 캐시 우선이라, 개발 중 파일을 고친 뒤에는 DevTools에서 SW 등록 해제·캐시 삭제 후 새로고침할 것.
 - 로직을 바꾸면 해당 assert를 같이 추가한다.
 - v1 확인 내역: Playwright로 모바일(390px)·데스크톱(1280/2048/2560px) 렌더링(가로 스크롤 없음), 입력·병합·달력·설정, 2기기 mock 동기화(추가·삭제 전파) 확인
