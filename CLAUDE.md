@@ -22,11 +22,12 @@ claude.ai 채팅(2026-12-11)에서 v1을 만들었고, 이 문서를 기준으�
 | 파일 | 역할 |
 |---|---|
 | `index.html` | 마크업 + 전체 CSS(라이트/다크, 모바일/데스크톱 미디어쿼리), CSP meta |
+| `boot.js` | 테마 색을 첫 화면 전에 적용(`smTheme`) |
 | `app.js` | 앱 전체 로직(약 1,170줄, 아래 섹션 순서) |
 | `sw.js` | 오프라인 캐시(캐시 우선, 버전 단위 교체). **배포 시 `VERSION`과 app.js `APP_VERSION`을 같이 올리고 `CHANGELOG.md`에 기록할 것(앱 안에는 변경 내역 표시 안 함).** 안 올리면 사용자에게 새 파일이 전달되지 않는다 |
 | `manifest.webmanifest` | PWA 설치, 앱 바로가기(새 메모/음성), share_target(GET) |
 | `icons/` | 192/512/maskable/apple-touch/favicon PNG. 원본 `icon-source.webp` |
-| `tools/make-icons.ps1` | 원본에서 초록 그림만 추출해 흰 바탕 + `#004806` 그림 PNG 생성 (Windows PowerShell, WPF) |
+| `tools/make-icons.ps1` | 원본에서 초록 그림만 추출해 투명 배경 + `#004806` 그림 PNG 생성(아이폰·maskable만 흰 바탕) (Windows PowerShell, WPF) |
 | `CHANGELOG.md` | 버전별 변경 내역 (개발용, 앱에 표시 안 함) |
 | `README.md` | 사용자용 배포·설정 안내 |
 
@@ -134,6 +135,13 @@ claude.ai 채팅(2026-12-11)에서 v1을 만들었고, 이 문서를 기준으�
 - OCR: `prepOCR`(확대·흑백·명암) + `tessWorker` 재사용, `S.ocr='ai'`면 `aiOCR`(streamAI에 image 인자).
 - 글꼴: `GFONTS` 3종(Google Fonts, CSP style-src/font-src 추가, SW가 캐시), 내 글꼴 `u:<파일명>` — IndexedDB kv `font:<이름>`에 보관, 동기화 시 `simplememo/fonts/<이름>` 업로드·다운로드(blobs API), 목록 `S.userFonts`는 meta.json `fonts`로 동기화(`validFonts`).
 
+## v2.3 (2026-12-31) 변경 요약 — 상세는 CHANGELOG.md
+- 테마: `boot.js`(head에서 동기 로드, CSP상 인라인 금지)가 localStorage `sm.theme`로 첫 화면 전에 `--tbg`/`--tfg` 적용, `window.smTheme`(colors·nightOn·apply)을 app.js와 공유. 나머지 색은 CSS `color-mix`로 파생(`--sub` 62%, `--line` 18%, `--c`=글자색). 설정 `S.theme{bg,fg}`·`dark`·`darkFrom/To`·`eink`(기기별, 동기화 안 함). 아이폰 홈 화면 앱에서 설정으로 바탕색을 바꾸면 한 번 다시 연다(`sm.reopenSet`, Simple Viewer와 같음).
+- 설정 UI: `--t-title`/`--t-desc`/`--opt-h`, 버튼 줄 `.btns`(같은 폭)/`.btns.c2`(2열), 시트 `.row`도 같은 폭.
+- 목록 행 `.r1` = `.ttl` | `.rw`(작성자·메모방, 줄어듦) | `.rt`(날짜, 고정). 달력 개수 `calCounts`. 표시용 메모방 이름 `gName`.
+- 모바일 입력창: `.crow` grid(글자 1행 / 아이콘 2행), editor focus 시 항상 `setExpanded(true)`.
+- 아이콘: `make-icons.ps1`이 원본 알파를 반영, 투명 배경(apple-touch·maskable만 흰 바탕). 아이콘 링크 `?i=3`.
+
 ## 미완료 · 후속 과제 (우선순위 순)
 0. **v2.2 미검증:** Google Fonts·내 글꼴 저장소 업로드·AI OCR·Tesseract 실제 인식(개발 환경 외부 네트워크 제한). 고정 메모 드래그는 터치 실기기 확인 필요.
 1. ~~첫 실행 안내 화면~~ 완료(2026-12-30, `openOnboarding`): 이름 입력 + 이 기기에만 저장 / GitHub 동기화 / 초대코드 참여. `S.onboarded`로 1회만, 메모가 이미 있는 기존 사용자는 건너뜀.
@@ -156,9 +164,9 @@ claude.ai 채팅(2026-12-11)에서 v1을 만들었고, 이 문서를 기준으�
 ## 검증 방법
 ```bash
 python3 -m http.server 8765        # 저장소 폴더에서
-# 브라우저: http://localhost:8765/?selftest=1 → 콘솔 "[selftest] OK 27 FAIL 0"
+# 브라우저: http://localhost:8765/?selftest=1 → 콘솔 "[selftest] OK 31 FAIL 0"
 ```
-- `selfTest()`의 검증 항목: sanitize, textOf, tagsOf, fmtTs(24h/12h/부분표시), mergeLists, mergeBody, ingest, b64, matchQuery(검색), pushRev(이력), ingest 카테고리·고정·휴지통, validCats, alive, 고정 순서(applyPinOrder), validFonts, 글꼴 스택
+- `selfTest()`의 검증 항목: sanitize, textOf, tagsOf, fmtTs(24h/12h/부분표시), mergeLists, mergeBody, ingest, b64, matchQuery(검색), pushRev(이력), ingest 카테고리·고정·휴지통, validCats, alive, 고정 순서(applyPinOrder), validFonts, 글꼴 스택, 달력 개수(calCounts), 메모방 이름(gName), 테마 색(smTheme.colors), RGB 변환
 - 서비스 워커가 캐시 우선이라, 개발 중 파일을 고친 뒤에는 DevTools에서 SW 등록 해제·캐시 삭제 후 새로고침할 것.
 - 로직을 바꾸면 해당 assert를 같이 추가한다.
 - v1 확인 내역: Playwright로 모바일(390px)·데스크톱(1280/2048/2560px) 렌더링(가로 스크롤 없음), 입력·병합·달력·설정, 2기기 mock 동기화(추가·삭제 전파) 확인

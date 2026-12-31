@@ -9,7 +9,7 @@ const isStandalone = () => matchMedia('(display-mode: standalone)').matches || n
 const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
 /* ---------- 앱 버전 (배포 시 sw.js VERSION도 같은 값으로, 변경 내역은 CHANGELOG.md) ---------- */
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -169,6 +169,7 @@ async function delUserFont(name) {
 const DEF = {
   userName: '나', autoAuthorTag: true, startMode: 'text', startGroup: 'last', layout: 'list', postGrid: '2x3', desktopWidth: 'wide',
   rowSize: 'm', rowLines: 1, listW: 20, postW: 40, ocr: 'device', userFonts: [],
+  theme: { bg: '#FFFFFF', fg: '#1F1F1F' }, dark: 'off', darkFrom: '19:00', darkTo: '07:00', eink: false, // 바탕·글자색 (Simple Viewer와 같은 규칙, 기기별)
   tsPos: 'head', sort: 'created', sortDir: 'asc',
   ts: { y: true, m: true, d: true, h: true, min: true }, hour12: false,
   fmt: { font: 'base', size: 16, tsize: 17, lh: 1.6, ls: 0, px: 16, py: 8 },
@@ -193,6 +194,8 @@ const saveSettings = () => DB.set('settings', S);
 const saveSS = () => DB.set('syncState', SS);
 const curGroup = () => S.groups.find(g => g.id === S.currentGroup) || S.groups[0];
 const groupOf = id => S.groups.find(g => g.id === id) || { id, name: id, shared: false, repo: '' };
+/** 화면에 보일 메모방 이름: 개인 메모방 기본 이름은 "'사용자이름' 메모" */
+const gName = g => (g.id === 'me' && (!g.name || g.name === DEF.groups[0].name) ? `${(S.userName || '나').trim() || '나'} 메모` : g.name);
 const touchMeta = () => { S.metaUpdatedAt = Date.now(); };
 const catOf = id => S.cats.find(c => c.id === id);
 const TRASH_DAYS = 30;
@@ -348,8 +351,8 @@ function memoHTML(m, g, { inSearch = false, trash = false, grip = false } = {}) 
     return `<div class="memo post${sel ? ' sel' : ''}${cur ? ' cur' : ''}" data-id="${esc(m.id)}"><div class="content">${m.body || esc(titleOf(m))}</div><div class="pft"><span>${pin}${esc([a, m.images?.length ? `사진 ${m.images.length}` : ''].filter(Boolean).join(' · '))}</span><span>${esc(ts)}</span></div></div>`;
   }
   const left = trash ? `${Math.max(0, Math.ceil((m.trashedAt + TRASH_DAYS * 864e5 - Date.now()) / 864e5))}일 후 삭제` : ts;
-  const rt = [inSearch ? g.name : '', a, left].filter(Boolean).join(' · ');
-  return `<div class="memo mrow${sel ? ' sel' : ''}${cur ? ' cur' : ''}${grip ? ' hasgrip' : ''}" data-id="${esc(m.id)}">${grip ? `<span class="grip" title="끌어서 순서 바꾸기" aria-label="끌어서 순서 바꾸기">${ico('grip')}</span>` : ''}${st.selecting ? `<input type="checkbox" class="chk-box"${sel ? ' checked' : ''} tabindex="-1" aria-hidden="true">` : ''}<div class="r1"><span class="ttl">${pin}${esc(titleOf(m))}</span><span class="rt">${esc(rt)}</span></div><div class="pv">${esc(previewLine(m))}</div></div>`;
+  const rw = [inSearch ? gName(g) : '', a].filter(Boolean).join(' · '); // 작성자·메모방은 따로 → 날짜는 항상 같은 오른쪽 열
+  return `<div class="memo mrow${sel ? ' sel' : ''}${cur ? ' cur' : ''}${grip ? ' hasgrip' : ''}" data-id="${esc(m.id)}">${grip ? `<span class="grip" title="끌어서 순서 바꾸기" aria-label="끌어서 순서 바꾸기">${ico('grip')}</span>` : ''}${st.selecting ? `<input type="checkbox" class="chk-box"${sel ? ' checked' : ''} tabindex="-1" aria-hidden="true">` : ''}<div class="r1"><span class="ttl">${pin}${esc(titleOf(m))}</span>${rw ? `<span class="rw">${esc(rw)}</span>` : ''}${left ? `<span class="rt">${esc(left)}</span>` : ''}</div><div class="pv">${esc(previewLine(m))}</div></div>`;
 }
 function renderPins() {
   const box = $('#pinBox'), show = st.tab === 'memo' && !st.searching && !st.trash && !isPost();
@@ -436,19 +439,24 @@ function renderSearch(list) {
   list.innerHTML = arr.length ? `<div class="daysep">검색 결과 ${arr.length}개</div>` + arr.slice(0, 300).map(m => memoHTML(m, groupOf(m.groupId), { inSearch: true })).join('') : '<div class="empty">검색 결과가 없습니다</div>';
   $('#listPane').scrollTop = 0;
 }
+/** 날짜별 메모 수: 작성일 또는 일정일이 그날인 메모 (한 메모는 하루에 한 번만 셈 — 그날을 누르면 보이는 목록과 같은 수) */
+function calCounts(arr) {
+  const by = {};
+  for (const m of arr) {
+    const c = dayKey(m.createdAt); by[c] = (by[c] || 0) + 1;
+    if (m.eventDate && m.eventDate !== c) by[m.eventDate] = (by[m.eventDate] || 0) + 1;
+  }
+  return by;
+}
 function renderCal() {
   const y = st.calMonth.getFullYear(), mo = st.calMonth.getMonth(), g = curGroup();
   $('#calTitle').textContent = `${y}년 ${mo + 1}월`;
-  const by = {}, mine = memos.filter(inView);
-  for (const m of mine) {
-    (by[dayKey(m.createdAt)] ||= { n: 0, ev: 0 }).n++;
-    if (m.eventDate) (by[m.eventDate] ||= { n: 0, ev: 0 }).ev++;
-  }
+  const mine = memos.filter(inView), by = calCounts(mine);
   const first = new Date(y, mo, 1).getDay(), today = dayKey(Date.now());
   let html = [...'일월화수목금토'].map(d => `<div class="dow">${d}</div>`).join('');
-  for (let i = 0; i < 42; i++) { // 칸 크기 고정: 메모 있는 날 = 오른쪽 위 점 + 아래 개수(1개도 표시), 일정 = 왼쪽 위 테두리 점
-    const d = new Date(y, mo, 1 - first + i), k = dayKey(d), b = by[k];
-    html += `<button class="day${d.getMonth() !== mo ? ' out' : ''}${k === today ? ' today' : ''}${k === st.calDay ? ' on' : ''}" data-k="${k}" aria-label="${fmtDay(k)} 메모 ${b?.n || 0}개${b?.ev ? `, 일정 ${b.ev}개` : ''}"><span>${d.getDate()}</span>${b?.n ? `<span class="mdot"></span><span class="n">${b.n}</span>` : ''}${b?.ev ? '<span class="evdot"></span>' : ''}</button>`;
+  for (let i = 0; i < 42; i++) { // 칸 크기 고정: 메모 있는 날 = 오른쪽 위 채워진 점 + 아래 개수(1개도 같은 표시)
+    const d = new Date(y, mo, 1 - first + i), k = dayKey(d), n = by[k] || 0;
+    html += `<button class="day${d.getMonth() !== mo ? ' out' : ''}${k === today ? ' today' : ''}${k === st.calDay ? ' on' : ''}" data-k="${k}" aria-label="${fmtDay(k)} 메모 ${n}개"><span>${d.getDate()}</span>${n ? `<span class="mdot"></span><span class="n">${n}</span>` : ''}</button>`;
   }
   $('#calGrid').innerHTML = html;
   const box = $('#calDay');
@@ -457,10 +465,9 @@ function renderCal() {
   box.innerHTML = `<div class="daysep">${fmtDay(st.calDay)}</div>` + (arr.map(m => memoHTML(m, g)).join('') || '<div class="empty">메모 없음</div>');
 }
 function renderHeader() {
-  const g = curGroup(), cat = S.viewCat && catOf(S.viewCat), who = g.shared ? ` · ${S.userName}` : '';
-  const title = st.trash ? '휴지통' : cat ? cat.name : g.name;
+  const g = curGroup(), cat = S.viewCat && catOf(S.viewCat);
+  const title = st.trash ? '휴지통' : cat ? cat.name : gName(g); // 한 줄 제목
   $('#gTitle').textContent = st.tab === 'cal' ? `${title} · 달력` : title;
-  $('#gSub').textContent = st.trash || cat ? g.name + who : g.shared ? `메모방${who}` : '개인 메모';
   $('#hMain').classList.toggle('hidden', st.selecting || st.searching);
   $('#hSearch').classList.toggle('hidden', !st.searching || st.selecting);
   $('#hSel').classList.toggle('hidden', !st.selecting);
@@ -468,7 +475,7 @@ function renderHeader() {
   ['actPin', 'actCat', 'actAI', 'actShare', 'actDel'].forEach(id => { $('#' + id).disabled = !st.sel.size; });
   $('#actMerge').disabled = st.sel.size < 2;
   $('#app').classList.toggle('trash', st.trash && st.tab === 'memo');
-  editor.dataset.ph = isDesk() ? `${cat ? cat.name : g.name}에 바로 입력하세요 · 첫 줄은 제목 · #태그 · Ctrl+Enter 완료` : '메모 입력 · 첫 줄은 제목';
+  editor.dataset.ph = isDesk() ? `${cat ? cat.name : gName(g)}에 바로 입력하세요 · 첫 줄은 제목 · #태그 · Ctrl+Enter 완료` : '메모 입력 · 첫 줄은 제목';
 }
 function updateEditHead() {
   const m = st.editingId && memos.find(x => x.id === st.editingId);
@@ -489,7 +496,40 @@ function applySettings() {
   document.documentElement.classList.toggle('rl0', !lines);
   r.setProperty('--list-w', (S.layout === 'post' ? S.postW : S.listW) + '%');
   const c = $('#composer'); c.classList.remove('w-narrow', 'w-wide', 'w-full'); c.classList.add('w-' + S.desktopWidth);
+  applyTheme();
   renderHeader();
+}
+/* ---------- 테마 (Simple Viewer와 같은 4종 + 사용자 색 · 자동 다크모드 · 전자잉크) ---------- */
+const THEMES = [
+  { name: '라이트', bg: '#FFFFFF', fg: '#1F1F1F' },
+  { name: '다크', bg: '#16191E', fg: '#B8BCB4' },
+  { name: '세피아', bg: '#F4ECD8', fg: '#5B4636' },
+  { name: '세이지그린', bg: '#DFE8D6', fg: '#2B3A28' },
+];
+const HEX_RE = /^#[0-9a-f]{6}$/i;
+const hexToRgb = hex => { const n = parseInt(String(hex || '#000000').replace('#', ''), 16) || 0; return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
+const rgbToHex = a => '#' + a.map(v => Math.max(0, Math.min(255, Math.round(+v || 0))).toString(16).padStart(2, '0')).join('').toUpperCase();
+const themeState = () => ({ bg: S.theme.bg, fg: S.theme.fg, dark: S.dark, darkFrom: S.darkFrom, darkTo: S.darkTo, eink: !!S.eink });
+let launchBg = null, reloading = false;
+function applyTheme({ fromSettings = false } = {}) {
+  if (!HEX_RE.test(S.theme.bg)) S.theme.bg = DEF.theme.bg;
+  if (!HEX_RE.test(S.theme.fg)) S.theme.fg = DEF.theme.fg;
+  const t = themeState(), c = smTheme.apply(t);
+  try { localStorage.setItem('sm.theme', JSON.stringify(t)); } catch {} // 다음 실행 때 첫 화면부터 같은 색 (boot.js)
+  launchBg ||= c.bg;
+  // 아이폰 홈 화면 앱은 상단 상태바 색을 시작 때만 반영 → 설정에서 바탕색을 바꾸면 한 번 다시 열기 (Simple Viewer와 같음)
+  if (fromSettings && !reloading && launchBg !== c.bg && IOS && isStandalone()) {
+    reloading = true;
+    Promise.all([flushEdit(), saveSettings()]).finally(() => { try { sessionStorage.setItem('sm.reopenSet', '글꼴 · 테마'); } catch {} location.reload(); });
+  }
+}
+const THEME_KEYS = ['theme', 'dark', 'darkFrom', 'darkTo', 'eink'];
+const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function watchNight() { // 자동 다크모드: 시간 지정은 1분마다, 시스템 설정은 바뀔 때 다시 적용
+  let was = smTheme.nightOn(themeState());
+  const check = () => { const now = smTheme.nightOn(themeState()); if (now !== was) { was = now; applyTheme(); } };
+  setInterval(check, 60000);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', check);
 }
 
 /* ---------- 공용 UI ---------- */
@@ -566,8 +606,8 @@ function openGroupMenu() {
   const g = curGroup(), base = memos.filter(m => alive(m) && m.groupId === g.id), tn = trashList().length;
   const row = (act, icon, name, sub, cur, cnt = '') => `<button class="mi${cur ? ' cur' : ''}" data-act="${esc(act)}" role="menuitem">${ico(icon)}${sub ? `<span class="two"><span>${esc(name)}</span><small>${esc(sub)}</small></span>` : `<span>${esc(name)}</span>`}<small>${cur ? ico('check') : cnt}</small></button>`;
   pop($('#groupBtn'), '<div class="cap">메모방</div>'
-    + S.groups.map(x => row('g:' + x.id, x.shared ? 'users' : 'user', x.name, x.shared ? `메모방 · ${S.userName}` : '개인 메모', x.id === g.id)).join('')
-    + `<hr><div class="cap">${esc(g.name)} · 카테고리</div>`
+    + S.groups.map(x => row('g:' + x.id, x.shared ? 'users' : 'user', gName(x), x.shared ? `메모방 · ${S.userName}` : '개인 메모', x.id === g.id)).join('')
+    + `<hr><div class="cap">${esc(gName(g))} · 카테고리</div>`
     + row('c:', 'list', '모든 메모', '', !st.trash && !S.viewCat, base.length)
     + S.cats.map(c => row('c:' + c.id, 'folder', c.name, '', !st.trash && S.viewCat === c.id, base.filter(m => (m.cats || []).includes(c.id)).length)).join('')
     + row('trash', 'trash', '휴지통', '', st.trash, tn || '')
@@ -1076,7 +1116,7 @@ async function openAI() {
   const p = S.ai.provider, g = curGroup(), selList = st.selecting && st.sel.size ? selectedMemos() : null;
   const s = sheet('AI로 취합 요약', `
 <p class="note" id="aiInfo"></p>
-${selList ? '' : `<div class="field"><span class="lbl">기간 (${esc(g.name)})</span><span class="inl"><input type="date" id="aiFrom" value="${dayKey(Date.now() - 6 * 864e5)}"> ~ <input type="date" id="aiTo" value="${dayKey(Date.now())}"></span></div>`}
+${selList ? '' : `<div class="field"><span class="lbl">기간 (${esc(gName(g))})</span><span class="inl"><input type="date" id="aiFrom" value="${dayKey(Date.now() - 6 * 864e5)}"> ~ <input type="date" id="aiTo" value="${dayKey(Date.now())}"></span></div>`}
 <div class="field"><span class="lbl">요약 방식</span><select id="aiKind"><option value="general">일반 요약</option><option value="care">간병·건강 기록 리포트</option><option value="todo">할 일 추출</option><option value="custom">직접 입력</option></select></div>
 <textarea id="aiInst" rows="3"></textarea>
 <div class="row"><button class="btn" data-x>닫기</button><button class="btn pri" id="aiGo">요약 시작</button></div>
@@ -1414,7 +1454,7 @@ const fText = (l, p, ph = '', desc = '') => `<label class="field"><span class="l
 const numTxt = (v, unit) => `${Math.round(v * 100) / 100}${unit}`;
 const fStep = (l, p, d, min, max, unit = '') => `<div><span class="lbl">${l}</span><div class="step" data-s="${p}" data-d="${d}" data-min="${min}" data-max="${max}" data-u="${unit}"><button type="button" data-dir="-1" aria-label="${l} 줄이기">−</button><output>${numTxt(getPath(S, p), unit)}</output><button type="button" data-dir="1" aria-label="${l} 늘리기">+</button></div></div>`;
 const fPair = (a, b) => `<div class="field pair">${a}${b}</div>`;
-const secretRow = (name, ph, link, linkText) => `<div class="field"><span class="lbl">${name === 'github' ? 'GitHub 토큰' : 'API 키'} <small style="font-weight:400;color:var(--sub)">· ${Secrets.has(name) ? '저장됨 (암호화)' : '미등록'}</small></span><div class="inl"><input type="password" id="sec-${name}" placeholder="${esc(ph)}" autocomplete="off"><button class="btn" data-sec-save="${name}">저장</button><button class="btn danger" data-sec-del="${name}">키 삭제</button></div><span class="desc"><a href="${link}" target="_blank" rel="noopener">${linkText}</a></span></div>`;
+const secretRow = (name, ph, link, linkText) => `<div class="field"><span class="lbl">${name === 'github' ? 'GitHub 토큰' : 'API 키'} <small style="font-weight:400;color:var(--sub)">· ${Secrets.has(name) ? '저장됨 (암호화)' : '미등록'}</small></span><input type="password" id="sec-${name}" placeholder="${esc(ph)}" autocomplete="off"><div class="btns" style="margin-top:8px"><button class="btn" data-sec-save="${name}">저장</button><button class="btn danger" data-sec-del="${name}">키 삭제</button></div><span class="desc"><a href="${link}" target="_blank" rel="noopener">${linkText}</a></span></div>`;
 function fontField() { // 글꼴 버튼 + '＋ 내 글꼴 추가' + 내 글꼴 목록(삭제)
   const opts = [['base', '기본'], ...GFONTS.map(f => [f.id, f.name]), ...S.userFonts.map(f => ['u:' + f.name, ufLabel(f.name)])];
   const kb = n => (n > 1048576 ? (n / 1048576).toFixed(1) + 'MB' : Math.round(n / 1024) + 'KB');
@@ -1422,6 +1462,18 @@ function fontField() { // 글꼴 버튼 + '＋ 내 글꼴 추가' + 내 글꼴 �
 <input type="file" id="ufFile" accept=".ttf,.otf,.woff,.woff2" hidden>
 ${S.userFonts.map(f => `<div class="ufrow"><span class="grow">${esc(f.name)}</span><span class="desc" style="margin:0">${kb(f.size)}</span><button class="btn danger" data-ufdel="${esc(f.name)}">삭제</button></div>`).join('')}
 <span class="desc">본명조·나눔명조·나눔고딕은 처음 고를 때 인터넷에서 받습니다. 내 글꼴(TTF·OTF·WOFF·WOFF2, 20MB 이하)은 동기화를 켜면 저장소에 보관되어 모든 기기에서 씁니다. 글꼴 사용권(라이선스)은 직접 확인하세요.</span></div>`;
+}
+function themeField() { // Simple Viewer '바탕과 글자색' · 전자잉크 · 자동 다크모드와 같은 구성
+  const preset = THEMES.some(t => t.bg === S.theme.bg && t.fg === S.theme.fg);
+  const rgb = k => { const v = hexToRgb(S.theme[k]); return `<div class="rgb" data-for="${k}"><b>${k === 'bg' ? '바탕' : '글자'}</b><input type="color" value="${S.theme[k].toLowerCase()}" aria-label="${k === 'bg' ? '바탕색' : '글자색'} 고르기">${['R', 'G', 'B'].map((n, i) => `<label>${n}<input type="number" min="0" max="255" data-c="${i}" value="${v[i]}"></label>`).join('')}</div>`; };
+  return `<div class="field"><span class="lbl">바탕과 글자색</span>
+<div class="swatches" id="themeSw">${THEMES.map(t => `<button type="button" data-bg="${t.bg}" data-fg="${t.fg}" style="background:${t.bg};color:${t.fg}" aria-pressed="${t.bg === S.theme.bg && t.fg === S.theme.fg}">${t.name}</button>`).join('')}</div>
+<details class="custom" id="customColors"${preset ? '' : ' open'}><summary>사용자 색 지정 (RGB)</summary>${rgb('bg')}${rgb('fg')}</details>
+<span class="desc">강조색(선택 표시 등)은 글자색을 씁니다.</span></div>
+${fToggle('전자잉크 모드', 'eink', '흰 바탕·검은 글자 고정, 화면 효과·반투명·그림자 제거, 대비 강화')}
+<div class="field"><span class="lbl">자동 다크모드</span><div class="chips" data-s="dark">${[['off', '끔'], ['system', '시스템 설정 따라'], ['time', '시간 지정']].map(([v, t]) => `<button type="button" data-v="${v}" aria-pressed="${S.dark === v}">${t}</button>`).join('')}</div>
+<div class="tm" id="darkTimes"${S.dark === 'time' ? '' : ' hidden'}><label>시작 <input type="time" data-s="darkFrom" value="${esc(S.darkFrom)}"></label><label>종료 <input type="time" data-s="darkTo" value="${esc(S.darkTo)}"></label></div>
+<span class="desc">어두운 시간에는 다크 테마(어두운 바탕)로 바뀝니다. 바탕이 이미 어두우면 그대로입니다.</span></div>`;
 }
 function catRows() {
   return S.cats.map((c, i) => `<tr data-i="${i}"><td><input data-ck="name" value="${esc(c.name)}" maxlength="30" aria-label="카테고리 이름"></td><td style="color:var(--sub);text-align:right">${memos.filter(m => alive(m) && (m.cats || []).includes(c.id)).length}개</td><td><button class="ib danger" data-cdel="${i}" aria-label="카테고리 삭제">${ico('x')}</button></td></tr>`).join('');
@@ -1445,7 +1497,7 @@ function openSettings(openSec) {
   el.innerHTML = `<div class="set-wrap"><div class="set-top"><button class="ib" id="setClose" aria-label="닫기">${ico('back')}</button><h2>설정</h2></div>
 <details class="sec"><summary>기본</summary>
 ${fText('사용자 이름', 'userName', '메모방에 표시될 이름')}
-${fChips('앱 열 때 보여줄 메모방', 'startGroup', [['last', '마지막으로 본 곳'], ...S.groups.map(g => [g.id, g.name])], { cols: 2 })}
+${fChips('앱 열 때 보여줄 메모방', 'startGroup', [['last', '마지막으로 본 곳'], ...S.groups.map(g => [g.id, gName(g)])], { cols: 2 })}
 ${fChips('앱 시작 시', 'startMode', [['text', '입력 화면'], ['list', '메모 목록'], ['voice', '음성 메모']], { desc: '입력 화면: 앱을 열면(5분 넘게 나갔다 와도) 새 메모 화면부터. ✓ 버튼으로 바로 목록. 아이폰은 OS 제한으로 화면을 한 번 눌러야 키보드가 올라옵니다.' })}
 ${fToggle('메모방에서 작성자 자동 태그', 'autoAuthorTag', '공유 메모방에 쓴 메모에 #작성자이름 태그를 붙입니다')}</details>
 <details class="sec"><summary>메모 목록</summary>
@@ -1460,11 +1512,12 @@ ${fChips('PC 입력창 폭', 'desktopWidth', [['narrow', '좁게'], ['wide', '�
 <details class="sec"><summary>시간 표시</summary>
 <div class="field"><span class="lbl">표시 항목</span><div class="chips">${[['y', '연'], ['m', '월'], ['d', '일'], ['h', '시'], ['min', '분']].map(([k, t]) => `<button type="button" data-tg="ts.${k}" aria-pressed="${!!S.ts[k]}">${t}</button>`).join('')}</div><span class="desc">예시: <b id="tsPrev">${esc(fmtTs(Date.now()))}</b></span></div>
 ${fToggle('12시간제 (AM/PM)', 'hour12')}</details>
-<details class="sec"><summary>글꼴 · 서식</summary>
+<details class="sec"><summary>글꼴 · 테마</summary>
 ${fontField()}
 ${fPair(fStep('제목 글자 크기', 'fmt.tsize', 1, 12, 32, 'px'), fStep('본문 글자 크기', 'fmt.size', 1, 12, 26, 'px'))}
 ${fPair(fStep('줄 간격', 'fmt.lh', 0.1, 1.1, 2.4), fStep('글자 간격', 'fmt.ls', 0.1, -1, 3, 'px'))}
 ${fPair(fStep('좌우 여백', 'fmt.px', 2, 4, 40, 'px'), fStep('위아래 여백', 'fmt.py', 2, 2, 30, 'px'))}
+${themeField()}
 <div class="preview"><div class="memo mrow"><div class="r1"><span class="ttl">미리보기 제목</span><span class="rt">${esc(fmtTs(Date.now()))}</span></div><div class="pv">오늘 점심 복약 완료, 수분 500ml #간병</div></div><div class="content">미리보기 제목\n오늘 점심 <mark>복약 완료</mark>, 수분 <span class="big">500ml</span>\n#간병</div></div></details>
 <details class="sec"><summary>카테고리</summary>
 <div class="note">메모 하나에 여러 카테고리를 붙일 수 있습니다. 상단 가운데 제목을 눌러 카테고리별로 보고, 그 상태에서 쓰는 메모는 자동으로 그 카테고리에 들어갑니다. 입력창 + 메뉴 › 카테고리, 또는 여러 개 선택 후 폴더 버튼으로 지정합니다.</div>
@@ -1474,28 +1527,28 @@ ${fPair(fStep('좌우 여백', 'fmt.px', 2, 4, 40, 'px'), fStep('위아래 여�
 <div class="note">입력창 + 메뉴에 표시됩니다. 완료체크: 누르면 바로 "복약 완료" 기록 · 선택: 선택지 중 하나 기록 · 숫자: 값 입력 후 기록 · 체크리스트: 입력창에 체크리스트 삽입. 태그는 자동으로 붙습니다.</div>
 <table class="ptable"><colgroup><col style="width:20%"><col style="width:19%"><col><col style="width:11%"><col style="width:14%"><col style="width:44px"></colgroup>
 <thead><tr><th>이름</th><th>종류</th><th>선택지/항목</th><th>단위</th><th>태그</th><th></th></tr></thead><tbody id="pBody">${presetRows()}</tbody></table>
-<button class="btn" id="pAdd">퀵슬롯 추가</button><div style="height:16px"></div></details>
+<div class="btns" style="padding-bottom:16px"><button class="btn" id="pAdd">퀵슬롯 추가</button></div></details>
 <details class="sec"><summary>메모방 · 공유</summary>
 <div class="note">공유 메모방(예: 병간호 기록, 가족 기록, 팀 업무)은 <b>별도 비공개 저장소</b>를 지정하고 함께 쓸 사람을 그 저장소의 Collaborator로 초대하세요. 기본 저장소를 공유하면 나의 메모까지 보입니다. 초대코드를 받은 사람은 아래 '참여'로 메모방을 추가합니다.</div>
 <table class="ptable"><colgroup><col style="width:30%"><col style="width:48px"><col><col style="width:136px"></colgroup>
 <thead><tr><th>이름</th><th>공유</th><th>저장소</th><th></th></tr></thead><tbody id="gBody">${groupRows()}</tbody></table>
-<div class="inl" style="padding:8px 0 16px"><button class="btn" id="gAdd">메모방 추가</button><input type="text" id="gCode" placeholder="초대코드 붙여넣기"><button class="btn" id="gJoin">참여</button></div></details>
+<div class="field" style="border:0;padding-top:8px"><input type="text" id="gCode" placeholder="초대코드 붙여넣기" autocomplete="off"><div class="btns" style="margin-top:8px"><button class="btn" id="gAdd">메모방 추가</button><button class="btn" id="gJoin">초대코드로 참여</button></div></div></details>
 <details class="sec"><summary>동기화 (GitHub)</summary>
 ${fToggle('동기화 사용', 'sync.enabled', '휴대폰·PC 어디서나 같은 메모를 봅니다')}
 ${secretRow('github', 'github_pat_...', 'https://github.com/settings/personal-access-tokens/new', '토큰 발급')}
 ${fText('기본 저장소', 'sync.repo', 'owner/simplememo-data')}${fText('브랜치', 'sync.branch', 'main')}
 <div class="field"><span class="lbl">동기화 시점 (자동)</span><span class="desc" style="margin-top:0">입력을 멈추고 5초 뒤(계속 쓰는 중이면 1분마다) · 앱을 열 때 · 다른 앱/탭으로 가거나 닫을 때 · 다시 돌아올 때 · 화면을 보는 동안 1분마다 · 인터넷 다시 연결 · 메뉴의 '지금 동기화'.<br>비용: GitHub API는 무료입니다(토큰당 시간당 5,000회 한도, 변경 없음 응답은 한도에서 빠짐). 이 방식은 시간당 수십 회 수준입니다.</span>
 ${syncStatusHTML()}<div id="remoteRes" class="note" style="padding-top:0"></div>
-<div class="inl"><button class="btn" id="sNow">지금 동기화</button><button class="btn" id="sChk">원격 변경 확인</button></div></div>
+<div class="btns"><button class="btn" id="sNow">지금 동기화</button><button class="btn" id="sChk">원격 변경 확인</button></div></div>
 <div class="note">토큰: Fine-grained token → Repository access에서 데이터 저장소만 선택 → Permissions › Contents: <b>Read and write</b>. 토큰·키는 이 기기에 암호화 저장되며 GitHub 외에는 전송되지 않습니다.</div></details>
 <details class="sec"><summary>AI 요약 (내 API 키)</summary>
 ${fChips('제공자', 'ai.provider', [['claude', 'Claude (Anthropic)'], ['gemini', 'Gemini (Google)']])}
 ${secretRow(p, info.ph, info.keyUrl, '키 발급 방법')}
-<div class="field"><span class="lbl">모델</span><div class="inl"><input type="text" data-s="ai.model.${p}" value="${esc(S.ai.model[p])}" list="modelList" autocomplete="off"><button class="btn" id="aiTest">연결 테스트</button></div>
+<div class="field"><span class="lbl">모델</span><input type="text" data-s="ai.model.${p}" value="${esc(S.ai.model[p])}" list="modelList" autocomplete="off"><div class="btns" style="margin-top:8px"><button class="btn" id="aiTest">연결 테스트</button></div>
 <datalist id="modelList"></datalist><span class="desc" id="aiTestRes">API 키는 이 브라우저에만 AES-GCM으로 암호화 저장되고, 요약 시 ${info.name} API로만 직접 전송됩니다.</span></div>
 ${fChips('사진 글자 인식(OCR)', 'ocr', [['device', '이 기기에서'], ['ai', 'AI로 (더 정확)']], { desc: `이 기기에서: 무료, 사진이 밖으로 나가지 않음. 반듯한 인쇄 글자에 적합하고 기울임꼴·손글씨는 정확도가 낮습니다.<br>AI로: 기울임꼴·손글씨·장식 글꼴까지 잘 읽지만 <b>사진이 ${info.name}에 전송</b>되고 API 사용료가 듭니다(위 키 사용).` })}</details>
 <details class="sec"><summary>가져오기 · 내보내기</summary>
-<div class="field"><div class="inl"><button class="btn" id="exJson">전체 백업 (JSON)</button><button class="btn" id="exMd">현재 메모방 Markdown</button><button class="btn" id="exSn">Simplenote용 JSON</button><button class="btn" id="imBtn">가져오기</button></div>
+<div class="field"><div class="btns c2"><button class="btn" id="exJson">전체 백업 (JSON)</button><button class="btn" id="exMd">현재 메모방 Markdown</button><button class="btn" id="exSn">Simplenote용 JSON</button><button class="btn" id="imBtn">가져오기</button></div>
 <input type="file" id="imFile" accept=".json,.txt,.md,.markdown,text/*" multiple hidden>
 <span class="desc">가져오기 지원: Simple Memo 백업 JSON, Simplenote 내보내기 JSON, Google Keep(Takeout) JSON, TXT/MD 파일(파일 1개 = 메모 1개).<br>아이폰 메모·삼성노트 → 메모를 '공유 › 파일에 저장(텍스트)' 후 가져오기, 또는 공유 메뉴에서 Simple Memo로 보내기(안드로이드).</span></div></details>
 <details class="sec"><summary>앱 설치 · 빠른 실행</summary>
@@ -1504,11 +1557,11 @@ ${fChips('사진 글자 인식(OCR)', 'ocr', [['device', '이 기기에서'], ['
 · 바로 입력: <code>${esc(base)}</code><br>· 음성 메모 바로 시작: <code>${esc(base)}?voice=1</code><br>
 · 앱을 거치지 않고 저장: '텍스트 입력 요청' → 'URL 열기' <code>${esc(base)}?add=</code> 뒤에 입력값 연결<br>
 <b>안드로이드</b>: 설치한 앱 아이콘을 길게 눌러 '새 메모'·'음성 메모' 바로가기를 홈 화면에 고정. 다른 앱의 공유 메뉴에서 Simple Memo 선택 시 내용이 새 메모로 들어옵니다.</div>
-<div class="inl" style="padding:0 0 16px"><button class="btn" data-copy="${esc(base)}">주소 복사</button><button class="btn" data-copy="${esc(base)}?voice=1">음성 주소 복사</button></div></details>
+<div class="btns" style="padding-bottom:16px"><button class="btn" data-copy="${esc(base)}">주소 복사</button><button class="btn" data-copy="${esc(base)}?voice=1">음성 주소 복사</button></div></details>
 <details class="sec"><summary>앱 정보 · 업데이트</summary>
 <div class="field"><span class="lbl">현재 버전</span><span class="ver">v${APP_VERSION}</span></div>
 ${fToggle('자동 업데이트', 'autoUpdate', '새 버전을 받아 두었다가 메모를 쓰고 있지 않을 때 적용합니다. 끄면 메뉴에 \'새 버전으로 업데이트\'가 표시됩니다.')}
-<div class="field"><span class="lbl">수동 업데이트</span><div class="inl"><button class="btn" id="updCheck">${Upd.ready ? '지금 업데이트' : '업데이트 확인'}</button><span id="updRes" class="desc" style="margin:0">${Upd.ready ? '새 버전이 준비되었습니다' : ''}</span></div></div></details>
+<div class="field"><span class="lbl">수동 업데이트</span><div class="btns"><button class="btn" id="updCheck">${Upd.ready ? '지금 업데이트' : '업데이트 확인'}</button></div><span id="updRes" class="desc">${Upd.ready ? '새 버전이 준비되었습니다' : ''}</span></div></details>
 </div>`;
   el.classList.remove('hidden');
   if (openSec) {
@@ -1521,11 +1574,26 @@ function afterSet(p) { // 설정 하나 바뀐 뒤 공통 처리
   const prev = $('#tsPrev'); if (prev) prev.textContent = fmtTs(Date.now());
   if (p === 'ai.provider') openSettingsKeep('AI 요약 (내 API 키)');
   if (p === 'sync.enabled') { setupSync(); if (S.sync.enabled) syncSoon(0); }
+  if (THEME_KEYS.includes(p)) {
+    const dt = $('#darkTimes'); if (dt) dt.hidden = S.dark !== 'time';
+    $('#themeSw')?.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.bg === S.theme.bg && b.dataset.fg === S.theme.fg));
+    applyTheme({ fromSettings: true });
+  }
+}
+function onRgbInput(t) { // 사용자 색: 색 고르기 또는 R·G·B 숫자
+  const box = t.closest('.rgb'), k = box.dataset.for;
+  if (t.type === 'color') S.theme[k] = t.value.toUpperCase();
+  else { const a = hexToRgb(S.theme[k]); a[+t.dataset.c] = t.value; S.theme[k] = rgbToHex(a); }
+  const v = hexToRgb(S.theme[k]);
+  box.querySelectorAll('input[type=number]').forEach(i => { if (i !== t) i.value = v[+i.dataset.c]; });
+  const cp = box.querySelector('input[type=color]'); if (cp !== t) cp.value = S.theme[k].toLowerCase();
+  afterSet('theme');
 }
 function bindSettings() {
   const el = $('#settings');
   el.addEventListener('input', e => {
     const t = e.target;
+    if (t.closest('.rgb')) return onRgbInput(t);
     if (t.dataset.s) {
       const v = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
       setPath(S, t.dataset.s, v);
@@ -1545,7 +1613,13 @@ function bindSettings() {
   el.addEventListener('click', async e => {
     if (e.target.closest('#ufAdd')) return el.querySelector('#ufFile').click();
     const ud = e.target.closest('[data-ufdel]');
-    if (ud) { if (await delUserFont(ud.dataset.ufdel)) openSettingsKeep('글꼴 · 서식'); return; }
+    if (ud) { if (await delUserFont(ud.dataset.ufdel)) openSettingsKeep('글꼴 · 테마'); return; }
+    const sw = e.target.closest('#themeSw > button');
+    if (sw) {
+      S.theme = { bg: sw.dataset.bg, fg: sw.dataset.fg };
+      el.querySelectorAll('.rgb').forEach(box => { const v = hexToRgb(S.theme[box.dataset.for]); box.querySelectorAll('input[type=number]').forEach(i => { i.value = v[+i.dataset.c]; }); box.querySelector('input[type=color]').value = S.theme[box.dataset.for].toLowerCase(); });
+      return afterSet('theme');
+    }
     const chip = e.target.closest('.chips[data-s] > button');
     if (chip) {
       const p = chip.parentElement.dataset.s, cur = getPath(S, p);
@@ -1646,7 +1720,7 @@ function bindSettings() {
   el.addEventListener('keydown', e => { if (e.target.id === 'cNew' && e.key === 'Enter') { e.preventDefault(); el.querySelector('#cAdd').click(); } });
   el.addEventListener('change', async e => {
     if (e.target.id === 'imFile' && e.target.files.length) importFiles([...e.target.files]);
-    if (e.target.id === 'ufFile' && e.target.files[0]) { const f = e.target.files[0]; e.target.value = ''; await addUserFont(f); openSettingsKeep('글꼴 · 서식'); }
+    if (e.target.id === 'ufFile' && e.target.files[0]) { const f = e.target.files[0]; e.target.value = ''; await addUserFont(f); openSettingsKeep('글꼴 · 테마'); }
   });
 }
 function openSettingsKeep(secTitle) { // 다시 그려도 보던 섹션·스크롤 유지
@@ -1766,7 +1840,10 @@ function bindMemoEvents(box) {
   // 체크리스트: 입력창에서 네모 칸을 누르면 완료 표시
   editor.addEventListener('click', e => { const c = e.target.closest('.chk'); if (c && editor.contains(c) && e.offsetX < parseFloat(getComputedStyle(c).paddingLeft)) { c.classList.toggle('on'); onEditorInput(); } });
   // 키보드가 올라와 있는 동안 아래 안전영역 여백 제거
-  editor.addEventListener('focus', () => { if (coarse.matches) document.documentElement.classList.add('kbd'); });
+  editor.addEventListener('focus', () => {
+    if (coarse.matches) document.documentElement.classList.add('kbd');
+    if (!isDesk() && !st.expanded) setExpanded(true); // 모바일: 메모 입력은 언제나 전체화면 (첫 진입·목록에서 새 메모 모두)
+  });
   editor.addEventListener('blur', () => document.documentElement.classList.remove('kbd'));
   // 저장·동기화·업데이트 트리거
   addEventListener('online', () => syncSoon(0));
@@ -1835,6 +1912,13 @@ function selfTest() {
   eq('고정 순서: 끈 순서대로 정렬', [...pa].sort(byPin).map(m => m.id), ['x', 'y', 'z']);
   eq('validFonts 검증', validFonts([{ name: '내글꼴.ttf', size: 10 }, { name: '../x.ttf' }, { name: 'a.exe' }, { name: '내글꼴.ttf' }]), [{ name: '내글꼴.ttf', size: 10 }]);
   eq('글꼴 스택', [fontStack('NanumGothic').startsWith('"Nanum Gothic"'), fontStack('u:a.ttf').startsWith(`"${ufFamily('a.ttf')}"`), fontStack('base') === BASE_FONT], [true, true, true]);
+  const d1 = new Date(2026, 0, 5, 9).getTime(), d2 = new Date(2026, 0, 6, 9).getTime();
+  eq('달력 개수: 작성일·일정일, 한 메모 하루 1번', calCounts([{ createdAt: d1, eventDate: null }, { createdAt: d1, eventDate: '2026-01-05' }, { createdAt: d2, eventDate: '2026-01-05' }]), { '2026-01-05': 3, '2026-01-06': 1 });
+  const un = S.userName; S.userName = '홍길동';
+  eq('메모방 이름 한 줄', [gName({ id: 'me', name: '나의 메모' }), gName({ id: 'me', name: '내 일기' }), gName({ id: 'g1', name: '병간호' })], ['홍길동 메모', '내 일기', '병간호']);
+  S.userName = un;
+  eq('테마 색: 기본·전자잉크·잘못된 값', [smTheme.colors({ bg: '#F4ECD8', fg: '#5B4636', dark: 'off' }), smTheme.colors({ bg: '#F4ECD8', fg: '#5B4636', eink: true }), smTheme.colors({ bg: 'red', fg: 'x' })], [{ bg: '#F4ECD8', fg: '#5B4636' }, { bg: '#FFFFFF', fg: '#000000' }, { bg: '#FFFFFF', fg: '#1F1F1F' }]);
+  eq('RGB 변환 왕복', rgbToHex(hexToRgb('#2b3a28')), '#2B3A28');
   console.log('[selftest] OK', ok.length, 'FAIL', fail.length, fail);
   return { ok: ok.length, fail };
 }
@@ -1861,7 +1945,10 @@ function selfTest() {
   if (shared || draft) { editor.innerHTML = shared ? textToHtml(shared) : sanitize(draft); st.dirty = true; await flushEdit(); localStorage.removeItem('sm.draft'); }
   if (prm.toString() && !prm.has('selftest')) history.replaceState(null, '', location.pathname);
   render(); setupSync();
-  startScreen();
+  watchNight();
+  let reopen = null; try { reopen = sessionStorage.getItem('sm.reopenSet'); sessionStorage.removeItem('sm.reopenSet'); } catch {}
+  if (reopen) openSettings(reopen); // 테마를 바꿔 다시 연 경우(아이폰 홈 화면 앱) 설정 화면 그대로
+  else startScreen();
   if (!S.onboarded && !prm.has('selftest')) { if (memos.length) { S.onboarded = true; saveSettings(); } else openOnboarding(); } // 기존 사용자는 건너뜀
   if (prm.get('voice') === '1' || S.startMode === 'voice') toggleMic();
   syncSoon(0); // 앱 열 때

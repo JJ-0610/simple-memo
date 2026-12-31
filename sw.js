@@ -1,7 +1,7 @@
 // 앱 파일 캐시 → 오프라인 실행. 배포할 때마다 VERSION을 올린다 (app.js의 APP_VERSION과 같은 값).
 // 새 버전은 설치만 해 두고 대기 → 앱이 'SKIP_WAITING'을 보내면(자동/수동 업데이트) 교체된다.
-const VERSION = 'sm-2.2.0';
-const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png', 'icons/favicon-32.png'];
+const VERSION = 'sm-2.3.0';
+const SHELL = ['./', 'index.html', 'boot.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png', 'icons/favicon-32.png'];
 const CDNS = ['https://cdn.jsdelivr.net/', 'https://fonts.googleapis.com/', 'https://fonts.gstatic.com/']; // OCR 엔진 · 글꼴
 self.addEventListener('install', e => {
   // HTTP 캐시를 건너뛰고 서버의 최신 파일을 받는다
