@@ -1,46 +1,39 @@
-# Simple Memo
+# Simple Viewer
 
-열자마자 바로 쓰는 메모 PWA. 빌드 없음, 순수 HTML/JS.
+개인용 문서·전자책·만화 뷰어(PWA). GitHub 비공개 저장소에 둔 파일을 아이폰·안드로이드·PC 어디서나 읽고, 읽던 위치·북마크·하이라이트·메모를 같은 저장소에 저장해 이어 읽습니다.
 
-## 1. 배포 (GitHub Pages)
-1. 새 저장소 생성 (예: `simple-memo`, Public 가능 — 앱 코드만 올라감)
-2. 이 폴더의 파일 전체 업로드 (`index.html`, `app.js`, `sw.js`, `manifest.webmanifest`, `icons/`)
-3. 저장소 Settings › Pages › Branch: `main` / `(root)` › Save
-4. `https://<아이디>.github.io/simple-memo/` 접속 → 홈 화면에 추가(아이폰 Safari 공유 메뉴 / 안드로이드 Chrome 앱 설치)
+- 지원 형식: TXT(UTF-8·CP949/EUC-KR·UTF-16 자동), EPUB, PDF(OCR 글자층 선택 가능), DOCX, ODT, FB2, RTF, Markdown, HTML, 만화(CBZ/ZIP), 이미지(JPG·PNG·WEBP·GIF)
+- 제외 형식: HWP, MOBI/AZW(아마존), CBR(RAR), DJVU
+- 현재 버전: `app/version.js` 참고, 변경 내용은 `CHANGELOG.md`
 
-업데이트 배포 시 `sw.js`의 `VERSION` 값을 올리면 다음 실행 때 새 버전으로 바뀝니다.
+## 폴더 구성
+| 경로 | 내용 |
+|---|---|
+| `app/` | 배포되는 앱 파일 전체(GitHub Pages로 공개) |
+| `app/version.js` | 앱 버전(한 곳에서 관리) |
+| `CHANGELOG.md` | 변경 이력 |
+| `tools/bump-version.ps1` | 버전 올리기(버전 번호 + 변경 이력 정리) |
+| `tools/make-icons.ps1` | 아이콘 PNG 다시 만들기 |
+| `.github/workflows/` | 자동 배포(pages.yml), 자동 릴리스(release.yml) |
+| `tests/` | 자동 테스트(Playwright) |
+| `HANDOFF.md`, `CLAUDE.md` | 인수인계·작업 규칙 |
 
-## 2. 동기화 (선택)
-메모는 항상 기기(IndexedDB)에 먼저 저장되고, 오프라인에서도 동작합니다.
-여러 기기 동기화는 **별도 비공개 저장소**를 데이터 저장소로 씁니다.
+## 처음 설정(한 번만)
+1. 이 폴더 전체를 앱 저장소(예: `novel-reader`)에 올립니다. GitHub 웹에서 "Add file → Upload files"로 폴더째 끌어다 놓아도 됩니다.
+2. 저장소 **Settings → Pages → Build and deployment → Source**를 **GitHub Actions**로 바꿉니다.
+3. **Actions** 탭에서 "배포(GitHub Pages)"가 초록색으로 끝나면 `https://[사용자].github.io/[저장소]/`에서 열립니다.
 
-1. 비공개 저장소 생성 (예: `simplememo-data`, Private, README로 초기화)
-2. https://github.com/settings/personal-access-tokens/new
-   - Repository access: `simplememo-data`만 선택
-   - Permissions › Contents: **Read and write**
-3. 앱 › 설정 › 동기화: 사용 체크, 토큰 저장, 기본 저장소 `아이디/simplememo-data`
-4. 동기화 시점 선택: 수동 / 변경 후 자동 / 앱 열 때·닫을 때 / 지정 시각
+## 새 버전 내는 방법
+1. 바뀐 내용을 `CHANGELOG.md`의 `## [다음 버전]` 아래에 적습니다(선택).
+2. PC에서 버전 올리기:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tools\bump-version.ps1 -Part patch -Note "고친 내용"
+   ```
+   - `-Part`: `patch`(오류 수정) / `minor`(기능 추가) / `major`(큰 변경)
+3. 바뀐 파일(`app/` 안 파일들, `CHANGELOG.md`)을 저장소에 올립니다.
+4. 자동으로 배포되고, 버전 태그(예: `v13.0.1`)와 릴리스가 만들어집니다(Actions 탭에서 확인).
+5. 각 기기에서 앱을 열면 "새 버전이 있습니다 → 업데이트" 알림이 뜹니다. 설정(톱니) → "새 버전 확인"으로 직접 확인할 수도 있습니다.
 
-저장 구조: `simplememo/meta.json`(그룹·프리셋), `simplememo/<그룹ID>.json`(메모).
-충돌은 메모 단위로 최종 수정시각이 늦은 쪽을 채택합니다.
-
-## 3. 공유 그룹 (예: 병간호 기록)
-1. 공유용 비공개 저장소를 하나 더 생성 (예: `care-log`) → Settings › Collaborators에서 간병인 초대
-2. 앱 › 설정 › 메모 그룹: 그룹 추가 → 공유 체크 → 저장소 `아이디/care-log` → 초대코드 복사
-3. 간병인: 본인 GitHub 토큰에 `care-log` 접근 권한(Contents Read/Write) 부여 → 앱에서 초대코드로 참여
-4. 공유 그룹의 메모에는 작성자 이름이 표시되고 `#이름` 태그가 자동으로 붙습니다
-
-> 기본 저장소를 공유하면 '나만의 메모'까지 보이므로, 공유 그룹은 반드시 별도 저장소를 지정하세요.
-
-## 4. AI 요약 (BYOK)
-설정 › AI 요약에서 Claude 또는 Gemini API 키 등록 → 연결 테스트로 모델 목록 확인.
-목록에서 메모 선택(길게 누르기) 또는 검색 패널에서 기간 지정 → [AI로 취합 요약하기].
-키는 브라우저에서 AES-GCM으로 암호화되어 localStorage에 저장되고(복호화 키는 추출 불가 형태로 IndexedDB에 보관), 요약 요청 시 각 제공자 API로만 직접 전송됩니다.
-
-## 5. 빠른 실행
-- 아이폰 단축어 'URL 열기': `…/simple-memo/` (바로 입력), `…/?voice=1` (음성 바로 시작), `…/?add=텍스트` (열면서 즉시 저장)
-  → 잠금화면 위젯 · 뒷면 탭 · 동작 버튼에 지정
-- 안드로이드: 앱 아이콘 길게 누르기 → '새 메모'·'음성 메모' 바로가기, 다른 앱 공유 메뉴 → Simple Memo
-
-## 점검
-`…/?selftest=1` 접속 후 브라우저 콘솔에 `[selftest] OK 16 FAIL 0` 확인.
+## 책 저장소
+- 책은 별도 **비공개** 저장소(예: `novels`)에 둡니다. 앱 첫 화면에서 저장소 이름과 토큰(Fine-grained, 해당 저장소만, Contents: Read and write)을 입력합니다.
+- 읽기 기록: `novels` 저장소의 `.novelreader/progress.json`, 내 글꼴: `.novelreader/fonts/`
